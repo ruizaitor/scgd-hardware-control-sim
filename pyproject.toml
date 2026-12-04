@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scgd-hardware-control-sim"
+version = "0.2.0"
+description = "Hardware-free Tkinter desktop UI and simulated cloud viewer for SCGD-OES instrument control."
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+dependencies = [
+    "matplotlib>=3.8",
+    "numpy>=1.26",
+    "openpyxl>=3.1",
+    "pandas>=2.1",
+    "pillow>=10.0",
+]

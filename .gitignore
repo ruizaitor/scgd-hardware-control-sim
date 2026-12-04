@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Runtime demo artifacts
+.schedule_runs/
+.sim_cloud/
+data/spectra/*.csv
+docs/logs/
+
+# IDE / OS
+.vscode/
+.DS_Store
+Thumbs.db

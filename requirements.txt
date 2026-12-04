@@ -1,0 +1,7 @@
+# Requires Python >=3.11 and a Python installation with Tkinter available.
+# Python and Tkinter are installed separately from these pip dependencies.
+matplotlib>=3.8
+numpy>=1.26
+openpyxl>=3.1
+pandas>=2.1
+pillow>=10.0

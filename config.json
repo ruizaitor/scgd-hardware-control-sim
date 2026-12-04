@@ -1,0 +1,151 @@
+{
+  "Peristaltic_Pump": {
+    "port": "SIMULATED_PORT",
+    "channels": {
+      "1": {
+        "tube_id": 229,
+        "back_angle": 0,
+        "direction": 0,
+        "mode": 1,
+        "flow_unit": 1
+      },
+      "2": {
+        "tube_id": 185,
+        "back_angle": 0,
+        "direction": 0,
+        "mode": 1,
+        "flow_unit": 1
+      },
+      "3": {
+        "tube_id": 185,
+        "back_angle": 0,
+        "direction": 0,
+        "mode": 1,
+        "flow_unit": 1
+      },
+      "4": {
+        "tube_id": 185,
+        "back_angle": 0,
+        "direction": 0,
+        "mode": 1,
+        "flow_unit": 1
+      }
+    },
+    "line_assignation": {
+      "1": "Blank",
+      "2": "Blank",
+      "3": "Sample",
+      "4": "Pattern"
+    },
+    "compositions": {
+      "Blank": {
+        "HNO_3": {
+          "value": 1,
+          "unit": "% v/v"
+        }
+      },
+      "Pattern": {
+        "Mn": {
+          "value": 1000,
+          "unit": "mg/L"
+        },
+        "Cd": {
+          "value": 1000,
+          "unit": "mg/L"
+        },
+        "Cu": {
+          "value": 1000,
+          "unit": "mg/L"
+        },
+        "Li": {
+          "value": 25,
+          "unit": "mg/L"
+        },
+        "Mg": {
+          "value": 20,
+          "unit": "mg/L"
+        },
+        "HNO_3": {
+          "value": 1,
+          "unit": "% v/v"
+        }
+      }
+    }
+  },
+  "Spectrometer": {
+    "output_directory": "data/spectra"
+  },
+  "Schedule_Testing": {
+    "sequence": [
+      {
+        "name": "Load optimal General position",
+        "type": "optimal_position",
+        "pump_channel": "",
+        "flow_rate_ml_min": "",
+        "multiple_valve_position": "",
+        "individual_valves": "",
+        "relative_x_mm": "",
+        "relative_y_mm": "",
+        "relative_z_mm": "",
+        "spectrometer": "",
+        "integration_time_ms": "",
+        "scans_avg": "",
+        "smooth": "",
+        "xtiming": "",
+        "repetitions": 1,
+        "duration_s": "",
+        "dark_correction": "",
+        "optimal_position_element": "General",
+        "chronogram_plan": "",
+        "composition_metadata": "",
+        "notes": "Read latest General XYZ from simulated store and move stage"
+      },
+      {
+        "name": "Demo dark reference",
+        "type": "measurement",
+        "pump_channel": "",
+        "flow_rate_ml_min": "",
+        "multiple_valve_position": "",
+        "individual_valves": "",
+        "relative_x_mm": "",
+        "relative_y_mm": "",
+        "relative_z_mm": "",
+        "spectrometer": "300-400",
+        "integration_time_ms": 50,
+        "scans_avg": 1,
+        "smooth": 0,
+        "xtiming": 3,
+        "repetitions": 1,
+        "duration_s": 0,
+        "dark_correction": 0,
+        "optimal_position_element": "",
+        "chronogram_plan": "",
+        "composition_metadata": "",
+        "notes": "Synthetic dark frame capture at 50 ms"
+      },
+      {
+        "name": "Demo calibration chronogram",
+        "type": "chronogram",
+        "pump_channel": "1,3,4",
+        "flow_rate_ml_min": "3.96,0.04,0.04",
+        "multiple_valve_position": 2,
+        "individual_valves": "3:1",
+        "relative_x_mm": "",
+        "relative_y_mm": "",
+        "relative_z_mm": "",
+        "spectrometer": "300-400",
+        "integration_time_ms": 50,
+        "scans_avg": 1,
+        "smooth": 0,
+        "xtiming": 3,
+        "repetitions": 1,
+        "duration_s": 0,
+        "dark_correction": 1,
+        "optimal_position_element": "",
+        "chronogram_plan": "[{\"duration_s\":3,\"pump_channel\":\"1,3,4\",\"flow_rate_ml_min\":\"3.96,0.04,0.04\",\"multiple_valve_position\":2,\"individual_valves\":\"3:1\",\"role\":\"pattern\",\"pulse\":1},{\"duration_s\":3,\"pump_channel\":\"1,3,4\",\"flow_rate_ml_min\":\"3.96,0.04,0.04\",\"multiple_valve_position\":1,\"individual_valves\":\"3:1\",\"role\":\"blank\",\"pulse\":1}]",
+        "composition_metadata": "Pattern",
+        "notes": "Short synthetic pattern/blank pulse cycle with simulated cloud verification"
+      }
+    ]
+  }
+}
