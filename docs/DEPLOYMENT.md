@@ -1,7 +1,7 @@
 # Portal deployment and source branch
 
 [Home](../README.md) · [Portal guide](../PORTAL_GUIDE.md) ·
-[Authentication](../AUTENTIFICACION.md)
+[Portal technical notes](../PORTAL.md)
 
 The portal's source is the remote repository's `main` branch. A local change
 or commit does not update the cloud portal. Push the reviewed commit to `main`

@@ -106,9 +106,8 @@ The initial entry screen supports two server-backed session roles (`portal/auth.
 
 ### Authentication & security credentials (`PORTAL_ADMIN_PASSWORD_HASH` and `PORTAL_SECRET_KEY`)
 
-See [AUTENTIFICACION.md](AUTENTIFICACION.md) for copy-paste setup commands on Windows
-and Google Cloud Run (including multi-admin configuration). Credentials are never
-stored in the repository; they are injected at runtime via environment variables:
+Credentials are never stored in the repository; they are injected at runtime via
+environment variables:
 
 - **`PORTAL_ADMIN_PASSWORD_HASH` (secure password hash):** an irreversible
   cryptographic fingerprint (`scrypt:` / `pbkdf2:`) of your admin password generated

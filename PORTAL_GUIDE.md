@@ -39,7 +39,7 @@ reused locally for the active execution. The browser may evict blocks when its
 memory budget is reached; evicted data is reloadable and never deletes
 BigQuery or local acquisition evidence.
 
-*Screenshot requested: Overview with device selector, spectrum and chronograms.*
+![Overview workspace showing latest spectrum and chronograms](PNG/Overview.png)
 
 ## Spectrum Analysis
 
@@ -50,7 +50,7 @@ row to inspect its spectrum and use the graph controls to navigate. The table
 and its general time series refresh when the workspace is revisited after
 background updates.
 
-*Screenshot requested: Spectrum Analysis showing filters, table and plot.*
+![Spectrum Analysis workspace showing filters, measurement table, and spectrum plot](PNG/Spectrum%20analysis.png)
 
 ## Position Scan
 
@@ -60,7 +60,7 @@ blank/sample classifications and review the displayed coverage before drawing
 conclusions. Historical registry and completeness details are in
 [analysis sequence review](docs/ANALYSIS_SEQUENCE_REVIEW.md).
 
-*Screenshot requested: Position Scan with a scan selected and result visible.*
+![Position Scan workspace with spatial SNR map](PNG/Position%20scan.png)
 
 ## Calibrations
 
@@ -74,7 +74,9 @@ adjustment is shared with other users and affects downstream quantification.
 Verified spectra are cached in memory (`VERIFIED_SPECTRA_CACHE`) and shared
 directly with the **Experimental** workspace.
 
-*Screenshot requested: Calibrations with the pulse graph and adjustment controls.*
+![Calibration chronogram showing pulse windows and detected feet](PNG/Chronogram%20analysis.png)
+
+![Calibration curve with weighted linear fit and figures of merit](PNG/Calibration.png)
 
 ## Experimental and Tunning
 
@@ -85,7 +87,9 @@ shows stability and repeatability/reproducibility results across tuning series.
 Inspect warnings and data coverage alongside the numeric results. Detailed
 analysis behavior is documented in [portal technical notes](PORTAL.md).
 
-*Screenshots requested: one Experimental result and one Tunning result.*
+![Tunning interday signal stability control chart and ANOVA summary](PNG/INTERDAY.png)
+
+![Tunning intraday repeatability and replicate spectrum inspector](PNG/Intraday.png)
 
 ## Schedule Testing
 
@@ -110,6 +114,6 @@ sidebar (synchronized with the portable unit via `devices/{device_id}.remote_con
 
 ## Further information
 
-See [portal technical notes](PORTAL.md) for analysis contracts and
-implementation, [authentication](AUTENTIFICACION.md) for administration,
-and [deployment](docs/DEPLOYMENT.md) for the Cloud Build and Cloud Run path.
+See [portal technical notes](PORTAL.md) for analysis contracts, authentication,
+and implementation, and [deployment](docs/DEPLOYMENT.md) for the Cloud Build
+and Cloud Run path.

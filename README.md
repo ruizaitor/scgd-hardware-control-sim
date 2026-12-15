@@ -4,7 +4,7 @@
 
 This public repository brings together:
 1. The **backend services** of the GELP laboratory portal (`app.py`, `portal/`, `bridge/`, and Google Cloud deployment/security files).
-2. The **complete technical documentation** of the GELP system (`docs/`, `PORTAL.md`, `PORTAL_GUIDE.md`, `UI_GUIDE.md`, `AUTENTIFICACION.md`).
+2. The **complete technical documentation** of the GELP system (`docs/`, `PORTAL.md`, `PORTAL_GUIDE.md`, `UI_GUIDE.md`).
 3. A **hardware-free desktop simulator** (`main.py`, `gelp/`) that mirrors the Tkinter instrument-control interface without physical hardware or cloud credentials.
 
 > **Note:** The web frontend (`templates/` and `static/` assets) is intentionally omitted from this repository. To explore the interactive web interface and live laboratory views, open the **[GELP LAB Portal](https://lab-portal-474692018619.europe-west1.run.app/)**.
@@ -38,7 +38,7 @@ Web Portal (Cloud Run) ──► Flask Backend API ─────────�
 | **BigQuery (`gelp_lab.measurements`)** | Nested v2 measurement store (1 row per spectrum with `wavelengths[]` / `intensities[]`, clustered by `configuration_id, timestamp`). | `portal/cloud/clients.py`, `docs/CLOUD_DATA_ARCHITECTURE.md` |
 | **Cloud Firestore (v2)** | Hierarchical device store (`devices/{device_id}/configurations`, `sequences`, `saved_sequences`, `commands`, `recovery_requests`) and live state. | `portal/cloud/firestore_schema.py`, `firestore.rules`, `firestore.indexes.json` |
 | **Cloud Build & Artifact Registry** | Automated build and deployment pipeline from `main`, including `firestore.rules` publishing. | `cloudbuild.yaml`, `firebase.json` |
-| **Secret Manager & IAM** | Injects admin secrets at runtime and isolates Guest/non-admin reads via a dedicated read-only service account (`PORTAL_VIEWER_SERVICE_ACCOUNT`). | `portal/auth.py`, `portal/cloud/clients.py`, `AUTENTIFICACION.md` |
+| **Secret Manager & IAM** | Injects admin secrets at runtime and isolates Guest/non-admin reads via a dedicated read-only service account (`PORTAL_VIEWER_SERVICE_ACCOUNT`). | `portal/auth.py`, `portal/cloud/clients.py` |
 | **Calibration Recovery Worker** | Private Cloud Run worker triggered by Eventarc (`calibration-recovery-v2`) to recover interrupted calibrations. | `portal/calibrations/recovery.py`, `docs/CALIBRATION_RECOVERY.md` |
 
 ### Backend API Modules (`app.py`, `portal/`, `bridge/`)
@@ -121,7 +121,7 @@ python -m unittest discover -s tests -v
 pip install -r requirements-portal.txt
 ```
 
-Running the backend against Google Cloud requires `BIGQUERY_PROJECT`, `PORTAL_SECRET_KEY`, and admin/viewer configuration as documented in [AUTENTIFICACION.md](AUTENTIFICACION.md) and [PORTAL.md](PORTAL.md).
+Running the backend against Google Cloud requires `BIGQUERY_PROJECT`, `PORTAL_SECRET_KEY`, and admin/viewer configuration as documented in [PORTAL.md](PORTAL.md).
 
 ---
 
@@ -133,7 +133,6 @@ Running the backend against Google Cloud requires `BIGQUERY_PROJECT`, `PORTAL_SE
 - **[System Architecture & Data Flow](docs/ARCHITECTURE.md)**
 - **[Portal Technical Notes](PORTAL.md)** & **[Portal Guide](PORTAL_GUIDE.md)**
 - **[Deployment & Cloud Run](docs/DEPLOYMENT.md)**
-- **[Authentication & Secrets](AUTENTIFICACION.md)**
 - **[Firestore Guide](docs/FIRESTORE_GUIDE.md)** & **[BigQuery Guide](docs/BIGQUERY_GUIDE.md)**
 - **[Instrument UI Guide](UI_GUIDE.md)**, **[Setup](docs/SETUP.md)** & **[Operations](docs/OPERATIONS.md)**
 - **[Bridge Integration Notes](bridge/README_INTEGRACION_INTERFAZ.md)**

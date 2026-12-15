@@ -12,7 +12,6 @@
 - [Data management and cache plan](DATA_MANAGEMENT_PLAN.md)
 - [Portal technical notes](../PORTAL.md)
 - [Portal deployment and source branch](DEPLOYMENT.md)
-- [Authentication and secrets administration](../AUTENTIFICACION.md)
 - [Bridge integration notes](../bridge/README_INTEGRACION_INTERFAZ.md) — proposed manual integration; not evidence that the bridge is active
 - [Interrupted calibration cloud worker](CALIBRATION_RECOVERY.md)
 

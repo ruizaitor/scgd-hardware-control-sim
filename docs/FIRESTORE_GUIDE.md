@@ -51,4 +51,4 @@ with `hardware_id` mapping legacy serial IDs transparently via
 Configuration lookup and Firestore reads can incur costs. The portal's
 browser refresh changes reduce some repeated lookups, but do not make all
 reads disappear. Credentials and operational access are described in
-[setup](SETUP.md) and [authentication](../AUTENTIFICACION.md).
+[setup](SETUP.md) and [portal technical notes](../PORTAL.md).

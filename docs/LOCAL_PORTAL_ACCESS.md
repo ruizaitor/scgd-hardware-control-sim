@@ -18,7 +18,7 @@ On Windows, `local_portal.py` also loads missing portal authentication variables
 (`PORTAL_SECRET_KEY`, `PORTAL_ADMIN_USER`, `PORTAL_ADMIN_PASSWORD_HASH`,
 `PORTAL_ADMIN_PASSWORD`, `PORTAL_AUTH_USERS_JSON`) from the current Windows user
 environment (`HKCU\Environment`) so admin credentials can stay outside Git and
-OneDrive. See [AUTENTIFICACION.md](../AUTENTIFICACION.md) for setup commands.
+OneDrive. See [portal technical notes](../PORTAL.md) for credential variables.
 
 Cloud Run continues running `app:app` through Gunicorn. Its Dockerfile does not copy
 `local_portal.py`, the local launcher or developer credentials. The existing
