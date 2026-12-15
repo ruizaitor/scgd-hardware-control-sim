@@ -1,0 +1,21 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "analysis_sequences",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {"fieldPath": "device_id", "order": "ASCENDING"},
+        {"fieldPath": "started_at_ms", "order": "ASCENDING"}
+      ]
+    },
+    {
+      "collectionGroup": "device_configuration",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {"fieldPath": "device_id", "order": "ASCENDING"},
+        {"fieldPath": "sequence_run_id", "order": "ASCENDING"}
+      ]
+    }
+  ],
+  "fieldOverrides": []
+}

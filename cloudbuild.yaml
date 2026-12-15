@@ -1,0 +1,69 @@
+substitutions:
+  _REGION: europe-west1
+  _SERVICE_NAME: lab-portal
+  _ARTIFACT_REPO: cloud-run
+  _RUNTIME_SERVICE_ACCOUNT: lab-portal-sa@gelp-dev.iam.gserviceaccount.com
+  _VIEWER_SERVICE_ACCOUNT: lab-portal-viewer@gelp-dev.iam.gserviceaccount.com
+  _BQ_DATASET: gelp_lab
+  _MEASUREMENTS_TABLE: measurements
+  _FIRESTORE_COLLECTION: device_configuration
+
+options:
+  default_logs_bucket_behavior: REGIONAL_USER_OWNED_BUCKET
+
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_ARTIFACT_REPO}/${_SERVICE_NAME}:$SHORT_SHA
+      - .
+
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - push
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_ARTIFACT_REPO}/${_SERVICE_NAME}:$SHORT_SHA
+
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - ${_SERVICE_NAME}
+      - --image
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_ARTIFACT_REPO}/${_SERVICE_NAME}:$SHORT_SHA
+      - --region
+      - ${_REGION}
+      - --platform
+      - managed
+      - --allow-unauthenticated
+      - --cpu
+      - "1"
+      - --memory
+      - 512Mi
+      - --concurrency
+      - "16"
+      - --min-instances
+      - "0"
+      - --max-instances
+      - "10"
+      - --service-account
+      - ${_RUNTIME_SERVICE_ACCOUNT}
+      - --update-env-vars
+      - BIGQUERY_PROJECT=$PROJECT_ID,BIGQUERY_DATASET=${_BQ_DATASET},MEASUREMENTS_TABLE=${_MEASUREMENTS_TABLE},FIRESTORE_COLLECTION=${_FIRESTORE_COLLECTION},PORTAL_VIEWER_SERVICE_ACCOUNT=${_VIEWER_SERVICE_ACCOUNT}
+
+  - name: node:22-slim
+    entrypoint: npx
+    args:
+      - --yes
+      - firebase-tools
+      - deploy
+      - --only
+      - firestore:rules
+      - --project
+      - $PROJECT_ID
+      - --non-interactive
+      - --force
+
+images:
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_ARTIFACT_REPO}/${_SERVICE_NAME}:$SHORT_SHA

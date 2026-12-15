@@ -12,7 +12,7 @@ venv/
 .schedule_runs/
 .sim_cloud/
 data/spectra/*.csv
-docs/logs/
+docs/logs/*.log
 
 # IDE / OS
 .vscode/

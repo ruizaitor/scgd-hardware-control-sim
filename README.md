@@ -1,146 +1,62 @@
-# SCGD-OES Hardware Control UI · Public Demo
+# SCGD-OES / GELP Backend, Simulator & Documentation
 
-> **Official Web Portal (Development Preview):** Ask for permission to access.
+> **Official Web Portal:** **[https://lab-portal-474692018619.europe-west1.run.app/](https://lab-portal-474692018619.europe-west1.run.app/)**
 
-This public repository is a **demo edition** published because the official SCGD-OES instrumentation repository is private. It provides a **hardware-free desktop UI viewer and simulator** that faithfully mirrors the real Tkinter instrument-control interface (`Manual`, `Sample`, `Schedule Testing`, and `Settings`), while replacing all physical laboratory hardware and real Google Cloud (`BigQuery` / `Firestore`) connections with local simulators that emulate device connection, spectrum acquisition, cloud upload, and verification status. The official web portal is in development and its source code is private; ask for permission to access it.
+This public repository brings together:
+1. The **backend services** of the GELP laboratory portal (`app.py`, `portal/`, `bridge/`, and Google Cloud deployment/security files).
+2. The **complete technical documentation** of the GELP system (`docs/`, `PORTAL.md`, `PORTAL_GUIDE.md`, `UI_GUIDE.md`, `AUTENTIFICACION.md`).
+3. A **hardware-free desktop simulator** (`main.py`, `gelp/`) that mirrors the Tkinter instrument-control interface without physical hardware or cloud credentials.
 
----
-
-## What This Demo Includes
-
-- **Exact 4-Tab Desktop Control UI (`main.py`, `gelp/ui/`)**:
-  - **Manual:** Interactive controls for the 4-channel peristaltic pump, 5 individual pinch valves, 6-position multi-port rotary valve (MPV), XYZ translation stage (`auto_home`, relative moves, confirmed position readback), and live/single-shot synthetic spectral capture.
-  - **Sample:** Live continuous spectral streaming across four UV–Vis bands (`200-300`, `300-400`, `400-500`, `500-600` nm) with dark correction, real-time Matplotlib plotting, and background simulated cloud batching.
-  - **Schedule Testing:** Sequence builder/loader backed by `schedule_blocks.xlsx` and `schedule_sequences.xlsx` (`CALIBRATION_CHRONOGRAM`, `XY_SCAN`, `TUNNING`), timed chronogram stage execution, crash/interruption recovery journals (`.schedule_runs/`), and post-run simulated cloud verification.
-    At the end of a sequence, confirm discharge-off with **Finish**; once peripheral shutdown is confirmed, the spectrometer becomes available for a new measurement while cloud processing can continue.
-  - **Settings:** Per-channel pump configuration, line assignment (`Blank`, `Sample`, `Pattern`), elemental solution compositions, and persistent device configuration in `config.json`.
-- **100% Hardware-Free Simulators (`gelp/hardware/`)**:
-  - `positioning/duet_backend.py`: In-memory XYZ stage state with coordinate limits, homing, confirmed-position readback, and stop interrupts (no network calls).
-  - `pumps/labmate4_controller.py`: In-memory Modbus RTU register simulation for safe flow-rate and unit (`uL/min` / `mL/min` / `L/min`) transitions (no USB/serial probing).
-    Register writes and pump setup run without physical-device delays; operator confirmations and scheduled measurement durations are still honored.
-  - `valves/individual_valve_controller.py` & `valves/mpv_controller.py`: Simulated GPIO pinch valves and 6-port encoder rotary valve state machine.
-  - `spectrometers/`: Pure-Python synthetic UV–Vis emission generator + persistent subprocess live worker (`sim_live_worker.py`) implementing the `START`/`PAUSE`/`RESUME`/`STOP` streaming protocol and Excel dark-reference matching.
-    Simulated dark captures contain the same detector baseline and noise as sample spectra, without emission peaks. Recapture dark references created before this change to avoid subtracting old simulated peaks.
-- **100% Simulated Cloud Backend (`gelp/cloud/`)**:
-  - Local in-memory `Firestore` & `BigQuery` simulators (`_sim_store.py`) that preserve configuration normalization, optimal XYZ lookup (`General`, `Mn`, `Cu`, `Cd`, `Li`, `Mg`), idempotent measurement batch uploads, XY preverification, partial-calibration continuation, and final sequence reconciliation returning `verified` status—with zero external credentials or cloud calls.
-  - Simulated connections and device operations omit real-world connection and hardware delays to speed up demo testing; their timing does not represent a physical installation.
-- **Workflow & Recovery Modules (`gelp/workflows/`)**:
-  - `ScheduleRecovery`, `ScheduleProgress`, `BackgroundUploads`, `TimedChronogram`, `cloud_resume`, and `calibration_continuation`.
+> **Note:** The web frontend (`templates/` and `static/` assets) is intentionally omitted from this repository. To explore the interactive web interface and live laboratory views, open the **[GELP LAB Portal](https://lab-portal-474692018619.europe-west1.run.app/)**.
 
 ---
 
-## Quick Start
+## How the System Works
 
-Requires Python 3.11 or newer, pip, and Tkinter. Tkinter is included with
-most Python installations; on some Linux distributions it must be installed
-separately (for example, `python3-tk` on Debian/Ubuntu). Verify it with
-`python -m tkinter` before starting the application.
-
-```bash
-git clone https://github.com/ruizaitor/scgd-hardware-control-sim.git
-cd scgd-hardware-control-sim
-
-python -m venv .venv
-# Linux / macOS:
-source .venv/bin/activate
-# Windows PowerShell:
-# .\.venv\Scripts\Activate.ps1
-
-pip install -r requirements.txt
-python main.py
+```text
+Portable Instrument (or Local Simulator)
+  ├── Configuration, sequences & run state ──► Cloud Firestore (v2: devices/{device_id}/...)
+  └── Spectral measurements (1 row/spectrum) ─► BigQuery (v2: gelp_lab.measurements)
+                                                      ▲
+Web Portal (Cloud Run) ──► Flask Backend API ─────────┘
+                            (app.py + portal/)
 ```
 
-Run the automated test suite (`unittest`):
-
-```bash
-python -m unittest discover -s tests -v
-```
+- The **instrument** acquires UV–Vis emission spectra and writes configuration/run metadata to **Firestore** and spectral arrays to **BigQuery**.
+- The **Flask backend** (`app.py`, `portal/`) joins both sources by `configuration_id` and `sequence_run_id`, runs analytical calculations (SNR maps, WLS calibrations, sample quantification, tuning ANOVA), and manages admin-only remote scheduling.
+- The **local simulator** (`main.py`, `gelp/`) runs completely offline with in-memory hardware and cloud mocks for hardware-free testing and demos.
 
 ---
 
-## Reading the Web Portal Results
+## Services Overview
 
-The portal turns spectra and scheduled measurements into views for inspecting
-signals and analytical performance. The figures below are **synthetic
-illustrations drawn from scratch**, not screenshots of the portal or
-experimental results. Their values, thresholds, times and positions are
-invented; the actual interface and results may differ. The desktop demo's cloud
-backend is local and simulated: it does not upload data to the live portal.
+### Cloud & Infrastructure Services (Google Cloud — `europe-west1`)
 
-### Overview
+| Service | Purpose | Configuration / Files |
+| :--- | :--- | :--- |
+| **Cloud Run (`lab-portal`)** | Hosts the Flask + Gunicorn portal backend (`1 vCPU`, `512 MiB`, concurrency `16`). | `Dockerfile`, `cloudbuild.yaml`, `app.py` |
+| **BigQuery (`gelp_lab.measurements`)** | Nested v2 measurement store (1 row per spectrum with `wavelengths[]` / `intensities[]`, clustered by `configuration_id, timestamp`). | `portal/cloud/clients.py`, `docs/CLOUD_DATA_ARCHITECTURE.md` |
+| **Cloud Firestore (v2)** | Hierarchical device store (`devices/{device_id}/configurations`, `sequences`, `saved_sequences`, `commands`, `recovery_requests`) and live state. | `portal/cloud/firestore_schema.py`, `firestore.rules`, `firestore.indexes.json` |
+| **Cloud Build & Artifact Registry** | Automated build and deployment pipeline from `main`, including `firestore.rules` publishing. | `cloudbuild.yaml`, `firebase.json` |
+| **Secret Manager & IAM** | Injects admin secrets at runtime and isolates Guest/non-admin reads via a dedicated read-only service account (`PORTAL_VIEWER_SERVICE_ACCOUNT`). | `portal/auth.py`, `portal/cloud/clients.py`, `AUTENTIFICACION.md` |
+| **Calibration Recovery Worker** | Private Cloud Run worker triggered by Eventarc (`calibration-recovery-v2`) to recover interrupted calibrations. | `portal/calibrations/recovery.py`, `docs/CALIBRATION_RECOVERY.md` |
 
-![Synthetic overview with a spectrum and two signal histories](docs/portal_examples/overview.png)
+### Backend API Modules (`app.py`, `portal/`, `bridge/`)
 
-The upper graph shows intensity in arbitrary units (a.u.) versus wavelength:
-peaks highlight wavelengths with stronger emission. The lower graphs follow
-the signed spectral area for two example copper lines over time. Changes in
-these histories help locate measurement events or changes in response; the
-area itself is not a concentration.
-
-### Spectrum analysis
-
-![Synthetic selected spectrum and list of captured spectra](docs/portal_examples/spectrum_analysis.png)
-
-Use the spectrum and its associated acquisition information to inspect one
-measurement at a time. The horizontal axis is wavelength in nanometres and the
-vertical axis is intensity. The example list shows time, XYZ position and
-spectral band; comparing measurements can reveal shifts, peaks or background
-changes.
-
-### Chronogram analysis
-
-![Synthetic chronogram with signal and example analysis windows](docs/portal_examples/chronogram.png)
-
-A chronogram tracks the spectral response over time rather than wavelength.
-For each spectrum, the signal is the **signed area relative to a linear
-baseline** over the selected wavelength region. The thin line illustrates
-individual values and the thicker line a smoothed trend. Shaded regions
-illustrate sample and integration windows; repeated peaks can be compared
-within and between levels. Negative areas are possible and do not by themselves
-represent negative concentrations.
-
-### Position scan
-
-![Synthetic position scan with the best measured point marked](docs/portal_examples/position_scan.png)
-
-The map compares measured X and Y positions at a fixed Z. Colour represents
-the sample's mean signal divided by the blank's standard deviation: higher
-values indicate a stronger signal relative to blank variability. The star
-marks the best **measured** position, not a guarantee of a global optimum.
-This ratio requires at least two valid blank measurements and positive blank
-noise.
-
-### Calibration
-
-![Synthetic calibration curve with weighted fit and error bars](docs/portal_examples/calibration.png)
-
-Each point represents the mean response of a standard concentration; error
-bars show its standard deviation. The line illustrates a weighted least-squares
-fit, and R² describes how closely the points follow it. The portal's fit does
-not subtract the blank from the sample levels. Its detection and quantification
-limits are estimated as `LOD = 3 × SD_blank / slope` and
-`LOQ = 10 × SD_blank / slope`, respectively. These depend on a meaningful
-positive slope and blank variability; the illustrated values are not validated
-performance claims.
-
-### Inter-day stability
-
-![Synthetic inter-day signal relative to a reference](docs/portal_examples/interday.png)
-
-Here each point shows an example run's mean signal relative to a 100%
-reference, with error bars indicating variability. Comparing runs across days
-can reveal drift or changes in precision. The warning and failure lines are
-illustrative only, not universal acceptance limits.
-
-### Intra-day repeatability
-
-![Synthetic repeatability bars and overlaid replicate spectra](docs/portal_examples/intraday.png)
-
-The bars illustrate relative standard deviation (`%RSD = 100 × SD / mean`)
-for repeated measurements: a lower value generally means better repeatability
-when the mean is meaningful. The overlaid spectra below show how closely
-replicates agree around a selected line. The dashed thresholds are examples,
-not evidence of instrument certification.
+| Module | Responsibility |
+| :--- | :--- |
+| **`app.py`** | Flask application factory, blueprint registration, gzip compression, security headers, and `/health` endpoint. |
+| **`portal/auth.py`** | Server-backed Admin/Guest session management, CSRF validation, and sliding-window rate limiting. |
+| **`portal/cloud/`** | BigQuery & Firestore clients (fail-closed Guest isolation), Firestore v2 schema helpers, TTL config cache, and bounded verified-spectra cache. |
+| **`portal/devices/`** | Device discovery, configuration snapshots, and measurement listing APIs. |
+| **`portal/measurements/`** | Spectral band extraction (NumPy binary search), signed-area integration, element definitions, and monthly summaries. |
+| **`portal/spectral_blocks/`** | Incremental cursor-based spectral block streaming with session-bound validation. |
+| **`portal/position_scan/`** | `XY_SCAN` execution discovery, duplicate review, spatial SNR map calculation, and optimal XYZ persistence. |
+| **`portal/calibrations/`** | `CALIBRATION_CHRONOGRAM` analysis, pulse-window/foot detection, weighted least-squares (WLS) regression, and shared Firestore overrides. |
+| **`portal/experimental/`** | `SAMPLE_CHRONOGRAM` quantification against saved calibration references, dilution/flow checks, and uncertainty/QC metrics. |
+| **`portal/tuning/`** | Intraday and interday drift monitoring, SNR checks, and one-way ANOVA repeatability/reproducibility. |
+| **`portal/remote_schedule/`** | Admin-only remote sequence queue, Server-Sent Events (SSE) stream, and exclusive plasma ON/OFF confirmation prompts. |
+| **`bridge/`** | Firestore remote-schedule and plasma-prompt bridge adapters for the portable Raspberry Pi instrument. |
 
 ---
 
@@ -148,26 +64,83 @@ not evidence of instrument certification.
 
 ```text
 scgd-hardware-control-sim/
-├── main.py                              # Tkinter desktop application (4 control tabs)
-├── config.json                          # Simulated pump, spectrometer & demo schedule config
-├── schedule_blocks.xlsx                 # Synthetic reusable schedule building blocks
-├── schedule_sequences.xlsx              # Synthetic demo sequences (CALIBRATION_CHRONOGRAM, XY_SCAN, TUNNING)
-├── data/dark_references/                # Synthetic dark-frame Excel fixtures
-├── docs/portal_examples/                # Synthetic illustrations of portal analyses
-├── gelp/
-│   ├── ui/                              # Shared widgets, styles, live spectrum controller
-│   ├── hardware/                        # Hardware-free stage, pump, valve & spectrometer simulators
-│   ├── cloud/                           # Local in-memory Firestore & BigQuery simulation layer
-│   └── workflows/                       # Chronogram, recovery, progress & upload journal logic
-├── tests/                               # Unit tests for simulated hardware, cloud, workflows & UI smoke check
-├── .github/workflows/ci.yml             # CI on Python 3.11 & 3.13 (xvfb + unittest + sanitization check)
-├── requirements.txt
-└── pyproject.toml
+├── app.py                        # Flask backend entry point (API + /health)
+├── portal/                       # Backend API blueprints, analytics & cloud clients (no frontend)
+│   ├── auth.py
+│   ├── cloud/
+│   ├── devices/
+│   ├── measurements/
+│   ├── spectral_blocks/
+│   ├── position_scan/
+│   ├── calibrations/
+│   ├── experimental/
+│   ├── tuning/
+│   └── remote_schedule/
+├── bridge/                       # Remote-schedule & plasma-prompt bridge for the portable system
+├── Dockerfile                    # Cloud Run container definition
+├── cloudbuild.yaml               # Cloud Build & Firestore rules deployment pipeline
+├── firestore.rules               # Firestore role-based security rules
+├── firestore.indexes.json        # Firestore composite indexes
+├── firebase.json                 # Firebase rules deployment config
+├── requirements-portal.txt       # Backend runtime dependencies
+├── main.py                       # Hardware-free Tkinter desktop simulator
+├── gelp/                         # Simulated hardware, cloud & workflow modules for local demos
+├── tests/                        # Unit and smoke tests for the simulator
+└── docs/                         # Full system, cloud, operations & development documentation
 ```
 
 ---
 
-## Privacy & Synthetic Data Notice
+## Quick Start
 
-- No real experimental spectra, calibration curves, laboratory files, vendor driver binaries (`.pyd` / `.so` / `.exe`), service-account credentials, internal IP addresses, or `google-cloud-*` runtime dependencies are included in this repository.
-- All spectra, dark references, optimal coordinates, images (`logo.png`, `peristaltic_pump.png`), and Excel schedules are 100% synthetic fixtures generated solely for demonstrating the instrumentation UI and verification architecture.
+### 1. Run the Hardware-Free Desktop Simulator & Tests
+
+Requires Python 3.11+ and Tkinter (`python -m tkinter`).
+
+```bash
+git clone https://github.com/ruizaitor/scgd-hardware-control-sim.git
+cd scgd-hardware-control-sim
+
+python -m venv .venv
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+# Linux / macOS:      source .venv/bin/activate
+
+pip install -r requirements.txt
+python main.py
+```
+
+Run the automated test suite:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+### 2. Install Backend Dependencies
+
+```bash
+pip install -r requirements-portal.txt
+```
+
+Running the backend against Google Cloud requires `BIGQUERY_PROJECT`, `PORTAL_SECRET_KEY`, and admin/viewer configuration as documented in [AUTENTIFICACION.md](AUTENTIFICACION.md) and [PORTAL.md](PORTAL.md).
+
+---
+
+## Documentation
+
+- **[Web Portal (Live)](https://lab-portal-474692018619.europe-west1.run.app/)**
+- **[Documentation Index](docs/README.md)**
+- **[Cloud Data Architecture (BigQuery v2 & Firestore v2)](docs/CLOUD_DATA_ARCHITECTURE.md)**
+- **[System Architecture & Data Flow](docs/ARCHITECTURE.md)**
+- **[Portal Technical Notes](PORTAL.md)** & **[Portal Guide](PORTAL_GUIDE.md)**
+- **[Deployment & Cloud Run](docs/DEPLOYMENT.md)**
+- **[Authentication & Secrets](AUTENTIFICACION.md)**
+- **[Firestore Guide](docs/FIRESTORE_GUIDE.md)** & **[BigQuery Guide](docs/BIGQUERY_GUIDE.md)**
+- **[Instrument UI Guide](UI_GUIDE.md)**, **[Setup](docs/SETUP.md)** & **[Operations](docs/OPERATIONS.md)**
+- **[Bridge Integration Notes](bridge/README_INTEGRACION_INTERFAZ.md)**
+
+---
+
+## Privacy & Credentials Notice
+
+- No service-account keys, real password hashes, vendor driver binaries, or raw experimental datasets are stored in this repository.
+- The local desktop simulator (`main.py`, `gelp/`, `data/dark_references/`) uses 100% synthetic fixtures and in-memory mocks.
