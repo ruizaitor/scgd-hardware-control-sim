@@ -11,7 +11,6 @@ from __future__ import annotations
 import copy
 import logging
 import os
-import queue
 import re
 import threading
 import time
@@ -19,16 +18,20 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from bridge.plasma_prompt_bridge import RemotePlasmaPromptBridge
+from bridge.plasma_prompt_bridge import (
+    DEFAULT_SEQUENCE_STATE_SUBCOLLECTION,
+    SEQUENCE_STATE_DOC_ID,
+    RemotePlasmaPromptBridge,
+)
+from portal.queue_order import next_command_id, order_reference
 
 logger = logging.getLogger(__name__)
 _DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._:@-]+$")
 MAX_DEVICE_ID_LENGTH = 128
 
 DEFAULT_AGENTS_COLLECTION = os.environ.get("REMOTE_AGENTS_COLLECTION", "remote_device_agents")
-DEFAULT_COMMANDS_COLLECTION = os.environ.get(
-    "REMOTE_COMMANDS_COLLECTION", "remote_schedule_commands"
-)
+DEFAULT_COMMANDS_COLLECTION = os.environ.get("REMOTE_COMMANDS_COLLECTION", "schedule_sequences")
+DEFAULT_STATE_SYNC_INTERVAL_S = float(os.environ.get("REMOTE_STATE_SYNC_INTERVAL_S", "15.0"))
 MAX_COMMAND_LOGS = 200
 
 
@@ -46,6 +49,7 @@ class RemoteExecutionContext:
     prompt_bridge: RemotePlasmaPromptBridge
     abort_event: threading.Event
     _bridge: RemoteScheduleBridge = field(repr=False)
+    progress_changed: threading.Event = field(default_factory=threading.Event, repr=False)
 
     def is_abort_requested(self) -> bool:
         return self.abort_event.is_set()
@@ -56,14 +60,37 @@ class RemoteExecutionContext:
         total: int,
         phase: str = "",
         message: str | None = None,
+        *,
+        percent: float | None = None,
+        upload: dict[str, Any] | None = None,
+        verification: dict[str, Any] | None = None,
     ) -> None:
         self._bridge.report_progress(
             step,
             total,
             phase,
             message=message,
+            percent=percent,
+            upload=upload,
+            verification=verification,
             command_id=self.command_id,
         )
+
+    def publish_sequence_state(
+        self,
+        state: dict[str, Any],
+        *,
+        sync_command_progress: bool = True,
+    ) -> None:
+        self._bridge.publish_sequence_state(
+            state,
+            command_id=self.command_id,
+            sync_command_progress=sync_command_progress,
+        )
+
+    @property
+    def state_sync_interval_s(self) -> float:
+        return self._bridge.state_sync_interval_s
 
     def append_log(self, text: str, level: str = "info", *, flush: bool = False) -> None:
         self._bridge.append_log(
@@ -86,15 +113,18 @@ class RemoteScheduleBridge:
         on_execute: Callable[[dict[str, Any], RemoteExecutionContext], Any] | None = None,
         on_abort: Callable[[dict[str, Any]], None] | None = None,
         saved_sequences_provider: Callable[[], list[dict[str, Any]]] | None = None,
+        metadata_provider: Callable[[], dict[str, Any]] | None = None,
         prompt_bridge: RemotePlasmaPromptBridge | None = None,
-        heartbeat_interval_s: float = 10.0,
+        heartbeat_interval_s: float = 5.0,
         poll_interval_s: float = 0.5,
         log_flush_interval_s: float = 0.15,
         log_batch_size: int = 8,
+        state_sync_interval_s: float = DEFAULT_STATE_SYNC_INTERVAL_S,
         agent_version: str = "1.0.0",
         capabilities: dict[str, Any] | None = None,
         agents_collection: str = DEFAULT_AGENTS_COLLECTION,
         commands_collection: str = DEFAULT_COMMANDS_COLLECTION,
+        sequence_state_subcollection: str = DEFAULT_SEQUENCE_STATE_SUBCOLLECTION,
         now_ms_fn: Callable[[], int] | None = None,
     ) -> None:
         if not isinstance(device_id, str) or not device_id.strip():
@@ -117,19 +147,23 @@ class RemoteScheduleBridge:
         self._on_execute = on_execute
         self._on_abort = on_abort
         self._saved_sequences_provider = saved_sequences_provider
+        self._metadata_provider = metadata_provider
         self._heartbeat_interval_s = max(0.05, float(heartbeat_interval_s))
         self._poll_interval_s = max(0.05, float(poll_interval_s))
         self._log_flush_interval_s = max(0.02, float(log_flush_interval_s))
         self._log_batch_size = max(1, int(log_batch_size))
+        self.state_sync_interval_s = max(0.05, float(state_sync_interval_s))
         self._agent_version = str(agent_version or "1.0.0")
         self._agents_collection = agents_collection
         self._commands_collection = commands_collection
+        self._sequence_state_subcollection = sequence_state_subcollection
         self._now_ms = now_ms_fn or _now_ms
 
         base_caps = {
             "plasma_prompt_bridge": True,
             "fast_snapshot": True,
             "remote_abort": True,
+            "ephemeral_sequence_state": True,
         }
         if isinstance(capabilities, dict):
             base_caps.update(capabilities)
@@ -140,6 +174,7 @@ class RemoteScheduleBridge:
             firestore_client=firestore_client,
             device_id=self.device_id,
             commands_collection=commands_collection,
+            sequence_state_subcollection=sequence_state_subcollection,
             now_ms_fn=self._now_ms,
         )
 
@@ -148,7 +183,7 @@ class RemoteScheduleBridge:
         self._active_command_id: str | None = None
         self._started = False
 
-        self._candidate_queue: queue.Queue[str] = queue.Queue()
+        self._queue_ready = threading.Event()
         self._queued_unsubscribe: Callable[[], None] | None = None
         self._snapshot_healthy = False
 
@@ -215,11 +250,7 @@ class RemoteScheduleBridge:
             except Exception:
                 pass
 
-        # Wake worker thread if blocked on candidate queue
-        try:
-            self._candidate_queue.put_nowait("")
-        except Exception:
-            pass
+        self._queue_ready.set()
 
         self.flush_logs()
 
@@ -241,10 +272,21 @@ class RemoteScheduleBridge:
             logger.exception("Failed to read saved sequences for heartbeat")
             return []
 
+    def _get_metadata(self) -> dict[str, Any]:
+        if self._metadata_provider is None:
+            return {}
+        try:
+            raw = self._metadata_provider()
+            return copy.deepcopy(raw) if isinstance(raw, dict) else {}
+        except Exception:
+            logger.exception("Failed to read metadata for heartbeat")
+            return {}
+
     def _publish_heartbeat(self) -> None:
         active_cmd = self.active_command_id
         status = "busy" if active_cmd else "online"
         saved_sequences = self._get_saved_sequences()
+        metadata = self._get_metadata()
 
         try:
             if self._store is not None:
@@ -256,6 +298,7 @@ class RemoteScheduleBridge:
                     capabilities=self._capabilities,
                     current_command_id=active_cmd,
                     active_command_id=active_cmd,
+                    metadata=metadata,
                 )
                 return
 
@@ -270,6 +313,7 @@ class RemoteScheduleBridge:
                 "capabilities": copy.deepcopy(self._capabilities),
                 "current_command_id": active_cmd,
                 "active_command_id": active_cmd,
+                "metadata": metadata,
             }
             self._firestore_client.collection(self._agents_collection).document(self.device_id).set(
                 doc, merge=True
@@ -314,10 +358,8 @@ class RemoteScheduleBridge:
     def _on_queued_commands(self, queued_commands: list[dict[str, Any]]) -> None:
         if self._stop_event.is_set():
             return
-        for cmd in queued_commands:
-            cmd_id = cmd.get("command_id")
-            if isinstance(cmd_id, str) and cmd_id:
-                self._candidate_queue.put(cmd_id)
+        if queued_commands:
+            self._queue_ready.set()
 
     def _attach_queued_listener(self) -> bool:
         try:
@@ -409,21 +451,34 @@ class RemoteScheduleBridge:
                     next_reconnect_at = now_mono + backoff_s
 
     # ---------------------------------------------------------- Atomic claim
-    def claim_command(self, command_id: str) -> dict[str, Any] | None:
+    def claim_command(self, command_id: str | None = None) -> dict[str, Any] | None:
         """Atomically claim a 'queued' command for this device."""
-        if not command_id:
-            return None
-
         if self._store is not None:
+            if command_id is None:
+                return self._store.claim_next_command(self.device_id)
             return self._store.claim_command(command_id, self.device_id, claimed_by=self.device_id)
 
         now_ms = self._now_ms()
-        doc_ref = self._firestore_client.collection(self._commands_collection).document(command_id)
+        collection = self._firestore_client.collection(self._commands_collection)
+        doc_ref = collection.document(command_id) if command_id else None
         try:
             from google.cloud import firestore as gc_firestore
 
             @gc_firestore.transactional
             def _claim_in_tx(transaction, ref):
+                if ref is None:
+                    order_ref = order_reference(
+                        self._firestore_client,
+                        self._agents_collection,
+                        self.device_id,
+                        self._commands_collection,
+                    )
+                    head = next_command_id(
+                        self._build_firestore_queued_query(), order_ref, transaction
+                    )
+                    if head is None:
+                        return None
+                    ref = collection.document(head)
                 snap = ref.get(transaction=transaction)
                 if not snap.exists:
                     return None
@@ -455,6 +510,8 @@ class RemoteScheduleBridge:
             tx = self._firestore_client.transaction()
             return _claim_in_tx(tx, doc_ref)
         except ImportError:
+            if doc_ref is None:
+                raise
             snap = doc_ref.get()
             if not snap.exists:
                 return None
@@ -482,6 +539,7 @@ class RemoteScheduleBridge:
         phase: str = "",
         message: str | None = None,
         *,
+        percent: float | None = None,
         command_id: str | None = None,
         upload: dict[str, Any] | None = None,
         verification: dict[str, Any] | None = None,
@@ -492,8 +550,11 @@ class RemoteScheduleBridge:
 
         safe_total = max(0, int(total))
         safe_step = max(0, int(step))
-        pct = round((safe_step / safe_total) * 100.0, 1) if safe_total > 0 else 0.0
-        pct = max(0.0, min(100.0, pct))
+        if percent is not None:
+            pct = round(max(0.0, min(100.0, float(percent))), 1)
+        else:
+            pct = round((safe_step / safe_total) * 100.0, 1) if safe_total > 0 else 0.0
+            pct = max(0.0, min(100.0, pct))
         progress: dict[str, Any] = {
             "current_block": safe_step,
             "total_blocks": safe_total,
@@ -506,6 +567,73 @@ class RemoteScheduleBridge:
         if isinstance(verification, dict):
             progress["verification"] = copy.deepcopy(verification)
         self._update_command(target_id, progress=progress)
+
+    def publish_sequence_state(
+        self,
+        state: dict[str, Any],
+        *,
+        command_id: str | None = None,
+        sync_command_progress: bool = True,
+    ) -> None:
+        """Write a periodic or event-driven snapshot to the ephemeral sequence collection."""
+        target_id = command_id or self.active_command_id
+        if not target_id or not isinstance(state, dict):
+            return
+        now_ms = self._now_ms()
+        payload = copy.deepcopy(state)
+        payload["command_id"] = target_id
+        payload["device_id"] = self.device_id
+        payload["updated_at_ms"] = now_ms
+        try:
+            if self._store is not None:
+                pub = getattr(self._store, "publish_sequence_state", None)
+                if callable(pub):
+                    pub(target_id, payload)
+            elif self._firestore_client is not None:
+                (
+                    self._firestore_client.collection(self._commands_collection)
+                    .document(target_id)
+                    .collection(self._sequence_state_subcollection)
+                    .document(SEQUENCE_STATE_DOC_ID)
+                    .set(payload, merge=True)
+                )
+        except Exception:
+            logger.exception("Failed to publish ephemeral sequence state for '%s'", target_id)
+
+        progress = payload.get("progress")
+        if sync_command_progress and isinstance(progress, dict):
+            try:
+                self._update_command(target_id, progress=progress)
+            except Exception:
+                logger.exception("Failed to sync command progress for '%s'", target_id)
+
+    def cleanup_sequence_state(self, command_id: str) -> None:
+        """Delete all documents in the ephemeral sequence collection once finished."""
+        if not command_id:
+            return
+        try:
+            if self._store is not None:
+                cleanup = getattr(self._store, "cleanup_sequence_state", None)
+                if callable(cleanup):
+                    cleanup(command_id)
+                return
+            if self._firestore_client is None:
+                return
+            col_ref = (
+                self._firestore_client.collection(self._commands_collection)
+                .document(command_id)
+                .collection(self._sequence_state_subcollection)
+            )
+            deleted = False
+            stream_fn = getattr(col_ref, "stream", None)
+            if callable(stream_fn):
+                for snap in stream_fn():
+                    snap.reference.delete()
+                    deleted = True
+            if not deleted:
+                col_ref.document(SEQUENCE_STATE_DOC_ID).delete()
+        except Exception:
+            logger.exception("Failed to clean up ephemeral sequence state for '%s'", command_id)
 
     def report_cloud_progress(
         self,
@@ -624,6 +752,11 @@ class RemoteScheduleBridge:
 
         now_ms = self._now_ms()
         doc_ref = self._firestore_client.collection(self._commands_collection).document(command_id)
+        if isinstance(progress, dict) and status is None and error is None and log_message is None:
+            updates = {f"progress.{key}": copy.deepcopy(value) for key, value in progress.items()}
+            updates["updated_at_ms"] = now_ms
+            doc_ref.update(updates)
+            return
         snap = doc_ref.get()
         if not snap.exists:
             return
@@ -679,19 +812,21 @@ class RemoteScheduleBridge:
 
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
+            if not self._queue_ready.wait(0.5):
+                continue
+            self._queue_ready.clear()
+            if self._stop_event.is_set():
+                return
             try:
-                command_id = self._candidate_queue.get(timeout=0.5)
-            except queue.Empty:
+                claimed = self.claim_command()
+            except Exception:
+                logger.exception("Could not claim the next queued command")
+                if not self._stop_event.wait(1):
+                    self._queue_ready.set()
                 continue
-
-            if not command_id or self._stop_event.is_set():
-                continue
-
-            claimed = self.claim_command(command_id)
-            if claimed is None:
-                continue
-
-            self._execute_claimed_command(claimed)
+            if claimed is not None:
+                self._execute_claimed_command(claimed)
+                self._queue_ready.set()
 
     def _execute_claimed_command(self, command: dict[str, Any]) -> None:
         command_id = str(command.get("command_id") or "").strip()
@@ -755,10 +890,27 @@ class RemoteScheduleBridge:
         )
 
         try:
+            total_blocks = len(command.get("blocks") or [])
             self._update_command(
                 command_id,
                 status="running",
                 log_message=f"Starting remote sequence '{command.get('sequence_name')}'",
+            )
+            self.publish_sequence_state(
+                {
+                    "sequence_name": command.get("sequence_name"),
+                    "status": "running",
+                    "progress": {
+                        "current_block": 0,
+                        "total_blocks": total_blocks,
+                        "phase": "sequence",
+                        "percent": 0.0,
+                        "message": f"Starting sequence '{command.get('sequence_name')}'",
+                    },
+                    "active_prompt": None,
+                },
+                command_id=command_id,
+                sync_command_progress=False,
             )
 
             with self.prompt_bridge.remote_execution_scope(
@@ -778,7 +930,6 @@ class RemoteScheduleBridge:
                     log_level="warning",
                 )
             else:
-                total_blocks = len(command.get("blocks") or [])
                 self._update_command(
                     command_id,
                     status="completed",
@@ -802,6 +953,7 @@ class RemoteScheduleBridge:
                 log_level="error" if final_status == "failed" else "warning",
             )
         finally:
+            self.cleanup_sequence_state(command_id)
             try:
                 unsubscribe_abort()
             except Exception:

@@ -30,22 +30,6 @@ SPECTRAL_LINES: dict[str, dict[str, dict[str, object]]] = {
             "wavelength_max": 403.736,
             "primary": True,
         },
-        "Mn_403.08_primary": {
-            "element": "Mn",
-            "label": "Mn 403.08 nm (principal)",
-            "nominal_nm": 403.076,
-            "wavelength_min": 402.963,
-            "wavelength_max": 403.239,
-            "primary": False,
-        },
-        "Mn_403_secondary": {
-            "element": "Mn",
-            "label": "Mn 403 nm (secondary emissions)",
-            "nominal_nm": 403.4,
-            "wavelength_min": 403.239,
-            "wavelength_max": 403.736,
-            "primary": False,
-        },
     },
 }
 

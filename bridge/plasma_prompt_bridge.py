@@ -22,9 +22,11 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_COMMANDS_COLLECTION = os.environ.get(
-    "REMOTE_COMMANDS_COLLECTION", "remote_schedule_commands"
+DEFAULT_COMMANDS_COLLECTION = os.environ.get("REMOTE_COMMANDS_COLLECTION", "schedule_sequences")
+DEFAULT_SEQUENCE_STATE_SUBCOLLECTION = os.environ.get(
+    "REMOTE_SEQUENCE_STATE_SUBCOLLECTION", "sequence_state"
 )
+SEQUENCE_STATE_DOC_ID = "live"
 
 
 def _now_ms() -> int:
@@ -70,12 +72,14 @@ class RemotePlasmaPromptBridge:
         firestore_client: Any | None = None,
         device_id: str | None = None,
         commands_collection: str = DEFAULT_COMMANDS_COLLECTION,
+        sequence_state_subcollection: str = DEFAULT_SEQUENCE_STATE_SUBCOLLECTION,
         now_ms_fn: Callable[[], int] | None = None,
     ) -> None:
         self._store = store
         self._firestore_client = firestore_client
         self._device_id = device_id
         self._commands_collection = commands_collection
+        self._sequence_state_subcollection = sequence_state_subcollection
         self._now_ms = now_ms_fn or _now_ms
 
         self._ctx_lock = threading.RLock()
@@ -120,6 +124,46 @@ class RemotePlasmaPromptBridge:
                         self._context_stack.pop(idx)
                         break
 
+    def _mirror_prompt_to_sequence_state(
+        self,
+        command_id: str,
+        *,
+        status: str,
+        active_prompt: dict[str, Any] | None,
+        now_ms: int,
+    ) -> None:
+        """Immediately mirror plasma prompt state to the ephemeral per-sequence collection."""
+        payload = {
+            "command_id": command_id,
+            "device_id": self._device_id,
+            "status": status,
+            "active_prompt": copy.deepcopy(active_prompt)
+            if isinstance(active_prompt, dict)
+            else None,
+            "updated_at_ms": now_ms,
+        }
+        try:
+            if self._store is not None:
+                pub = getattr(self._store, "publish_sequence_state", None)
+                if callable(pub):
+                    pub(command_id, payload)
+                return
+            if self._firestore_client is None:
+                return
+            (
+                self._firestore_client.collection(self._commands_collection)
+                .document(command_id)
+                .collection(self._sequence_state_subcollection)
+                .document(SEQUENCE_STATE_DOC_ID)
+                .set(payload, merge=True)
+            )
+        except Exception:
+            logger.debug(
+                "Failed to mirror plasma prompt to ephemeral sequence state for '%s'",
+                command_id,
+                exc_info=True,
+            )
+
     def _publish_prompt(
         self,
         command_id: str,
@@ -130,24 +174,7 @@ class RemotePlasmaPromptBridge:
         origin_session_id: str,
         ttl_ms: int,
     ) -> None:
-        if self._store is not None:
-            self._store.publish_prompt(
-                command_id,
-                kind=kind,
-                message=message,
-                ttl_ms=ttl_ms,
-                prompt_id=prompt_id,
-                origin_session_id=origin_session_id,
-            )
-            return
-
-        if self._firestore_client is None:
-            raise RuntimeError(
-                "RemotePlasmaPromptBridge requires either 'store' or 'firestore_client'"
-            )
-
         now_ms = self._now_ms()
-        doc_ref = self._firestore_client.collection(self._commands_collection).document(command_id)
         prompt = {
             "prompt_id": prompt_id,
             "kind": kind,
@@ -159,6 +186,26 @@ class RemotePlasmaPromptBridge:
             "responded_at_ms": None,
             "responded_by_session_id": None,
         }
+        if self._store is not None:
+            self._store.publish_prompt(
+                command_id,
+                kind=kind,
+                message=message,
+                ttl_ms=ttl_ms,
+                prompt_id=prompt_id,
+                origin_session_id=origin_session_id,
+            )
+            self._mirror_prompt_to_sequence_state(
+                command_id, status="waiting_prompt", active_prompt=prompt, now_ms=now_ms
+            )
+            return
+
+        if self._firestore_client is None:
+            raise RuntimeError(
+                "RemotePlasmaPromptBridge requires either 'store' or 'firestore_client'"
+            )
+
+        doc_ref = self._firestore_client.collection(self._commands_collection).document(command_id)
         doc_ref.set(
             {
                 "active_prompt": prompt,
@@ -166,6 +213,9 @@ class RemotePlasmaPromptBridge:
                 "updated_at_ms": now_ms,
             },
             merge=True,
+        )
+        self._mirror_prompt_to_sequence_state(
+            command_id, status="waiting_prompt", active_prompt=prompt, now_ms=now_ms
         )
 
     def _mark_prompt_expired(self, command_id: str, prompt_id: str) -> None:
@@ -204,10 +254,31 @@ class RemotePlasmaPromptBridge:
         except Exception:
             logger.exception("Failed to mark prompt '%s' as expired", prompt_id)
 
-    def _restore_running_status(self, command_id: str) -> None:
+    def _restore_running_status(self, command_id: str, *, already_running: bool = False) -> None:
+        now_ms = self._now_ms()
+        if already_running:
+            self._mirror_prompt_to_sequence_state(
+                command_id, status="running", active_prompt=None, now_ms=now_ms
+            )
+            return
         if self._store is not None:
             try:
+                cmd = self._store.get_command(command_id)
+                if isinstance(cmd, dict) and (
+                    cmd.get("abort_requested")
+                    or cmd.get("status") in {"abort_requested", "aborted", "failed", "completed"}
+                ):
+                    self._mirror_prompt_to_sequence_state(
+                        command_id,
+                        status=str(cmd.get("status") or "abort_requested"),
+                        active_prompt=None,
+                        now_ms=now_ms,
+                    )
+                    return
                 self._store.update_command_state(command_id, status="running")
+                self._mirror_prompt_to_sequence_state(
+                    command_id, status="running", active_prompt=None, now_ms=now_ms
+                )
             except Exception:
                 logger.exception("Failed to restore running status on store")
             return
@@ -215,7 +286,6 @@ class RemotePlasmaPromptBridge:
         if self._firestore_client is None:
             return
 
-        now_ms = self._now_ms()
         doc_ref = self._firestore_client.collection(self._commands_collection).document(command_id)
         try:
             snap = doc_ref.get()
@@ -231,6 +301,9 @@ class RemotePlasmaPromptBridge:
                 return
             if data.get("status") != "running":
                 doc_ref.set({"status": "running", "updated_at_ms": now_ms}, merge=True)
+            self._mirror_prompt_to_sequence_state(
+                command_id, status="running", active_prompt=None, now_ms=now_ms
+            )
         except Exception:
             logger.exception("Failed to restore running status on Firestore")
 
@@ -292,7 +365,7 @@ class RemotePlasmaPromptBridge:
 
         decision_event = threading.Event()
         state_lock = threading.Lock()
-        outcome: dict[str, bool | None] = {"confirmed": None, "reason": None}
+        outcome = {"confirmed": None, "reason": None, "already_running": False}
 
         def _handle_snapshot(snapshot: dict[str, Any]) -> None:
             if not isinstance(snapshot, dict):
@@ -306,11 +379,16 @@ class RemotePlasmaPromptBridge:
                     isinstance(active_prompt, dict) and active_prompt.get("prompt_id") == prompt_id
                 )
 
-                if snapshot.get("abort_requested") or snapshot.get("status") in {
-                    "abort_requested",
-                    "aborted",
-                    "failed",
-                }:
+                is_plasma_off = resolved_kind in {"plasma_off", "abort_plasma_off"}
+                abort_blocks_prompt = (
+                    snapshot.get("status") in {"aborted", "failed"}
+                    if is_plasma_off
+                    else (
+                        bool(snapshot.get("abort_requested"))
+                        or snapshot.get("status") in {"abort_requested", "aborted", "failed"}
+                    )
+                )
+                if abort_blocks_prompt:
                     outcome["confirmed"] = False
                     outcome["reason"] = "abort_requested"
                     decision_event.set()
@@ -358,6 +436,7 @@ class RemotePlasmaPromptBridge:
                     ):
                         outcome["confirmed"] = True
                         outcome["reason"] = "confirmed"
+                        outcome["already_running"] = snapshot.get("status") == "running"
                         decision_event.set()
                     else:
                         logging.getLogger(__name__).warning(
@@ -387,7 +466,7 @@ class RemotePlasmaPromptBridge:
                 pass
 
         if signaled and outcome["confirmed"] is True:
-            self._restore_running_status(command_id)
+            self._restore_running_status(command_id, already_running=outcome["already_running"])
             if logger is not None:
                 logger(f"-> Remote confirmation received ({resolved_kind})")
             return True

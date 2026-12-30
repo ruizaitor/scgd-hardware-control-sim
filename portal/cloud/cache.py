@@ -169,6 +169,7 @@ def verified_spectra_cache_key(
     w_max: float,
     *,
     registry_version: Any = None,
+    sequence_run_id: str | None = None,
 ) -> tuple[Any, ...]:
     """Canonical cache key shared across Calibrations and Experimental for the same verified run."""
     timestamps = [int(item["timestamp"]) for item in accepted]
@@ -176,10 +177,11 @@ def verified_spectra_cache_key(
         id(bq_client),
         str(table),
         tuple(sorted(str(cid) for cid in config_ids)),
-        min(timestamps),
-        max(timestamps),
+        min(timestamps) if timestamps else None,
+        max(timestamps) if timestamps else None,
         len(timestamps),
         round(float(w_min), 6),
         round(float(w_max), 6),
         registry_version,
+        sequence_run_id,
     )

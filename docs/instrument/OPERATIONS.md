@@ -153,7 +153,7 @@ remains available during this wait. If the spectrometer reconnects, the current
 measurement block continues with the remaining spectra and retains the same
 execution ID. A timeout or failed restart enters the discharge-off confirmation
 gate before peripheral shutdown. For interrupted runs, use **Resume Sequence**
-and consult [the recovery guide](SCHEDULE_RECOVERY.md); it reuses the saved run
+and consult [the recovery guide](RECOVERY.md); it reuses the saved run
 ID, but XYZ restoration must be confirmed before measurements continue.
 
 ## Logs and troubleshooting

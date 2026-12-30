@@ -1,6 +1,7 @@
 """Private Eventarc worker for interrupted calibration uploads."""
 
 import re
+from datetime import UTC, datetime, timedelta
 
 import numpy as np
 from flask import Flask, request
@@ -196,7 +197,7 @@ def process_request(key, *, device_doc_id=None):
     app.logger.info(
         "Calibration recovery %s: BigQuery result confirmed, status=%s stage=%s", key, status, index
     )
-    ref.update({"result_ready": True})
+    ref.update({"result_ready": True, "expire_at": datetime.now(UTC) + timedelta(days=60)})
     app.logger.info("Calibration recovery %s: Firestore notification published", key)
 
 

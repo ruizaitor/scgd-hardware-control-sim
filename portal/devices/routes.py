@@ -125,15 +125,31 @@ def _restrict_to_sample(configurations, record):
     return [config for config in configurations if config["configuration_id"] in allowed]
 
 
-def _sample_predicate(record):
-    if record is None or record.get("verified_acquisitions") is None:
+def _sample_predicate(record, client):
+    if record is None:
+        return ""
+    if record.get("manifest_location") == "bigquery":
+        manifest_table = cloud._manifest_table_id(client)
+        return f"""AND EXISTS (SELECT 1 FROM {manifest_table} AS m
+                WHERE m.sequence_run_id = @sample_run_id
+                  AND m.configuration_id = measurement.configuration_id
+                  AND m.timestamp = measurement.timestamp)"""
+    if record.get("verified_acquisitions") is None:
         return ""
     return """AND EXISTS (SELECT 1 FROM UNNEST(@sample_pairs) AS sample
-                WHERE sample.cid = configuration_id AND sample.ts = timestamp)"""
+                WHERE sample.cid = measurement.configuration_id
+                  AND sample.ts = measurement.timestamp)"""
 
 
 def _add_sample_parameter(config, record):
-    if record is not None and record.get("verified_acquisitions") is not None:
+    if record is None:
+        return config
+    if record.get("manifest_location") == "bigquery":
+        config.query_parameters = [
+            *config.query_parameters,
+            bigquery.ScalarQueryParameter("sample_run_id", "STRING", record["sequence_run_id"]),
+        ]
+    elif record.get("verified_acquisitions") is not None:
         config.query_parameters = [*config.query_parameters, _sample_pairs_parameter(record)]
     return config
 
@@ -164,12 +180,26 @@ def _add_month_parameter(config, ranges):
     return config
 
 
-def _configuration_snapshots(device_id=None):
+def _configuration_snapshots(device_id=None, *, start_ms=None, end_ms=None):
     client = cloud.get_firestore_client()
     if client is None:
         return []
     use_v2 = fs_schema.is_v2_client(client)
-    cache_key = (id(client), "v2" if use_v2 else cloud.FIRESTORE_COLLECTION, device_id or "")
+    bounded_start = (
+        max(0, int(start_ms) - 86_400_000)
+        if isinstance(start_ms, (int, float)) and not isinstance(start_ms, bool)
+        else None
+    )
+    bounded_end = (
+        int(end_ms) if isinstance(end_ms, (int, float)) and not isinstance(end_ms, bool) else None
+    )
+    cache_key = (
+        id(client),
+        "v2" if use_v2 else cloud.FIRESTORE_COLLECTION,
+        device_id or "",
+        bounded_start,
+        bounded_end,
+    )
     hit, cached = FIRESTORE_CONFIG_CACHE.get(cache_key)
     if hit:
         return [dict(item) for item in cached]
@@ -178,6 +208,13 @@ def _configuration_snapshots(device_id=None):
         if device_id:
             canonical_id = fs_schema.resolve_device_id(client, device_id)
             query = fs_schema.configurations_collection(client, canonical_id)
+            if bounded_start is not None and bounded_end is not None and hasattr(query, "where"):
+                try:
+                    query = query.where(filter=FieldFilter("timestamp", ">=", bounded_start)).where(
+                        filter=FieldFilter("timestamp", "<=", bounded_end)
+                    )
+                except Exception:
+                    query = fs_schema.configurations_collection(client, canonical_id)
             for document in query.stream():
                 data = document.to_dict() or {}
                 data["configuration_id"] = document.id
@@ -204,6 +241,36 @@ def _configuration_snapshots(device_id=None):
             snapshots.append(data)
     FIRESTORE_CONFIG_CACHE.set(cache_key, [dict(item) for item in snapshots])
     return snapshots
+
+
+def _latest_configuration_for_device(client, device_id):
+    """Fetch only the single newest configuration document for a device (1 Firestore read)."""
+    canonical_id = fs_schema.resolve_device_id(client, device_id)
+    cache_key = (id(client), "v2_latest_cfg", canonical_id)
+    hit, cached = FIRESTORE_CONFIG_CACHE.get(cache_key)
+    if hit:
+        return dict(cached) if cached is not None else None
+    col = fs_schema.configurations_collection(client, canonical_id)
+    latest = None
+    try:
+        from google.cloud import firestore as gc_firestore
+
+        if hasattr(col, "order_by"):
+            for document in (
+                col.order_by("timestamp", direction=gc_firestore.Query.DESCENDING).limit(1).stream()
+            ):
+                data = document.to_dict() or {}
+                data["configuration_id"] = document.id
+                data["device_id"] = canonical_id
+                latest = data
+                break
+    except Exception:
+        latest = None
+    if latest is None:
+        snaps = _configuration_snapshots(canonical_id)
+        latest = max(snaps, key=lambda item: int(item.get("timestamp", 0))) if snaps else None
+    FIRESTORE_CONFIG_CACHE.set(cache_key, dict(latest) if latest is not None else None)
+    return dict(latest) if latest is not None else None
 
 
 def _configuration_snapshot(client, device_id, configuration_id):
@@ -418,7 +485,9 @@ def _measurement_payload(row, configurations):
         "position_y": position["y"],
         "position_z": position["z"],
         "spectrum": spectrum_points(
-            row if ("wavelengths" in row and "intensities" in row) else row.get("spectrum")
+            row
+            if ("wavelengths" in row.keys() and "intensities" in row.keys())
+            else row.get("spectrum")
         ),
     }
 
@@ -435,12 +504,10 @@ def devices():
             for dev in device_docs:
                 cid = dev["device_id"]
                 live = dev.get("live") if isinstance(dev.get("live"), dict) else {}
-                snaps = _configuration_snapshots(cid)
-                latest_cfg = (
-                    max(snaps, key=lambda item: int(item.get("timestamp", 0)))
-                    if snaps
-                    else {"device_id": cid, "timestamp": 0}
-                )
+                latest_cfg = _latest_configuration_for_device(client, cid) or {
+                    "device_id": cid,
+                    "timestamp": 0,
+                }
                 item = _device_payload(latest_cfg)
                 item["device_id"] = cid
                 if dev.get("display_name"):
@@ -474,7 +541,7 @@ def device_data():
         month_ranges = selected_month_ranges(request.args)
         requested_page, limit = _page_parameters()
         position_filter = _requested_position_filter()
-        configurations = _configuration_snapshots(device_id)
+        configurations = _configuration_snapshots(device_id, start_ms=start_ms, end_ms=end_ms)
         if position_filter:
             configurations = [
                 configuration
@@ -681,9 +748,9 @@ def device_latest():
         table_id = cloud._measurements_table_id(client)
         query = f"""
             SELECT timestamp, configuration_id, wavelengths, intensities
-            FROM {table_id}
+            FROM {table_id} AS measurement
             WHERE configuration_id IN UNNEST(@configuration_ids)
-              {_sample_predicate(sample_record)}
+              {_sample_predicate(sample_record, client)}
             ORDER BY timestamp DESC, configuration_id DESC
             LIMIT 1
         """
@@ -773,7 +840,14 @@ def device_timeseries():
         if wavelength_min > wavelength_max:
             raise ValueError("wavelength_min must not exceed wavelength_max")
         limit = max(1, min(int(request.args.get("limit", "2000")), 2000))
-        configurations = _restrict_to_sample(_configuration_snapshots(device_id), sample_record)
+        configurations = _restrict_to_sample(
+            _configuration_snapshots(
+                device_id,
+                start_ms=start_ms if sample_record is None else None,
+                end_ms=end_ms if sample_record is None else None,
+            ),
+            sample_record,
+        )
         reference_id = request.args.get("match_configuration", "").strip()
         if reference_id:
             match_position = request.args.get("match_position", "").strip().lower() in {
@@ -801,31 +875,95 @@ def device_timeseries():
         if client is None:
             return jsonify({"device_id": device_id, "points": [], "truncated": False})
         order = "DESC" if reference_id else "ASC"
-        query = f"""
-            SELECT
-              timestamp,
-              configuration_id,
-              wavelengths,
-              intensities
-            FROM {cloud._measurements_table_id(client)}
-            WHERE configuration_id IN UNNEST(@configuration_ids)
-              AND timestamp BETWEEN @start_ms AND @end_ms
-              {_sample_predicate(sample_record)}
-              {_month_predicate(month_ranges)}
-            ORDER BY timestamp {order}, configuration_id {order}
-            LIMIT @limit_plus_one
-        """
-        job_config = _query_parameters(
-            configuration_ids,
-            start_ms,
-            end_ms,
-            limit_plus_one=("INT64", limit + 1),
-        )
+        require_coverage = request.args.get("require_coverage") == "1"
+        if require_coverage:
+            wl_pad = 2.0
+            query = f"""
+                SELECT
+                  timestamp,
+                  configuration_id,
+                  ARRAY(
+                    SELECT w
+                    FROM UNNEST(wavelengths) AS w WITH OFFSET AS idx
+                    WHERE w BETWEEN @wl_min_pad AND @wl_max_pad
+                    ORDER BY idx
+                  ) AS wavelengths,
+                  ARRAY(
+                    SELECT intensities[SAFE_OFFSET(idx)]
+                    FROM UNNEST(wavelengths) AS w WITH OFFSET AS idx
+                    WHERE w BETWEEN @wl_min_pad AND @wl_max_pad
+                    ORDER BY idx
+                  ) AS intensities
+                FROM {cloud._measurements_table_id(client)} AS measurement
+                WHERE configuration_id IN UNNEST(@configuration_ids)
+                  AND timestamp BETWEEN @start_ms AND @end_ms
+                  {_sample_predicate(sample_record, client)}
+                  {_month_predicate(month_ranges)}
+                ORDER BY timestamp {order}, configuration_id {order}
+                LIMIT @limit_plus_one
+            """
+            job_config = _query_parameters(
+                configuration_ids,
+                start_ms,
+                end_ms,
+                limit_plus_one=("INT64", limit + 1),
+                wl_min_pad=("FLOAT64", wavelength_min - wl_pad),
+                wl_max_pad=("FLOAT64", wavelength_max + wl_pad),
+            )
+        else:
+            query = f"""
+                SELECT
+                  timestamp,
+                  configuration_id,
+                  (
+                    SELECT
+                      CASE
+                        WHEN COUNT(*) < 2 THEN 0.0
+                        ELSE
+                          COALESCE(
+                            SUM(
+                              CASE
+                                WHEN next_w IS NOT NULL THEN 0.5 * (y + next_y) * (next_w - w)
+                                ELSE 0.0
+                              END
+                            ),
+                            0.0
+                          )
+                          - 0.5 * (
+                            ARRAY_AGG(y ORDER BY w ASC LIMIT 1)[OFFSET(0)]
+                            + ARRAY_AGG(y ORDER BY w DESC LIMIT 1)[OFFSET(0)]
+                          ) * (MAX(w) - MIN(w))
+                      END
+                    FROM (
+                      SELECT
+                        w,
+                        intensities[SAFE_OFFSET(idx)] AS y,
+                        LEAD(w) OVER (ORDER BY w) AS next_w,
+                        LEAD(intensities[SAFE_OFFSET(idx)]) OVER (ORDER BY w) AS next_y
+                      FROM UNNEST(wavelengths) AS w WITH OFFSET AS idx
+                      WHERE w BETWEEN @wl_min AND @wl_max
+                    )
+                  ) AS area_under_curve
+                FROM {cloud._measurements_table_id(client)} AS measurement
+                WHERE configuration_id IN UNNEST(@configuration_ids)
+                  AND timestamp BETWEEN @start_ms AND @end_ms
+                  {_sample_predicate(sample_record, client)}
+                  {_month_predicate(month_ranges)}
+                ORDER BY timestamp {order}, configuration_id {order}
+                LIMIT @limit_plus_one
+            """
+            job_config = _query_parameters(
+                configuration_ids,
+                start_ms,
+                end_ms,
+                limit_plus_one=("INT64", limit + 1),
+                wl_min=("FLOAT64", wavelength_min),
+                wl_max=("FLOAT64", wavelength_max),
+            )
         _add_sample_parameter(job_config, sample_record)
         _add_month_parameter(job_config, month_ranges)
         rows = list(client.query(query, job_config=job_config).result(page_size=250))
         truncated = len(rows) > limit
-        require_coverage = request.args.get("require_coverage") == "1"
 
         def row_area(row):
             if require_coverage:
@@ -839,8 +977,12 @@ def device_timeseries():
                     )
                 except (ValueError, TypeError, KeyError, LookupError, OverflowError):
                     return None
+            if "area_under_curve" in row.keys() and row["area_under_curve"] is not None:
+                return float(row["area_under_curve"])
             pts = spectrum_points(
-                row if ("wavelengths" in row and "intensities" in row) else row.get("spectrum")
+                row
+                if ("wavelengths" in row.keys() and "intensities" in row.keys())
+                else row.get("spectrum")
             )
             if pts:
                 return area_under_curve(pts, wavelength_min, wavelength_max)
@@ -910,10 +1052,10 @@ def device_timeseries_batch():
         order = "DESC" if reference_id else "ASC"
         query = f"""
             SELECT timestamp, configuration_id, wavelengths, intensities
-            FROM {cloud._measurements_table_id(client)}
+            FROM {cloud._measurements_table_id(client)} AS measurement
             WHERE configuration_id IN UNNEST(@configuration_ids)
               AND timestamp BETWEEN @start_ms AND @end_ms
-              {_sample_predicate(sample_record)}
+              {_sample_predicate(sample_record, client)}
             ORDER BY timestamp {order}, configuration_id {order}
             LIMIT @limit_plus_one
         """

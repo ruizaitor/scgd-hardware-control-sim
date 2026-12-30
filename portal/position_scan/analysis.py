@@ -589,3 +589,215 @@ def combine_general_snr(results):
         "elements": list(results),
         "policy_version": "xy-snr-general-v1",
     }
+
+
+def _fmt_mm(value):
+    rounded = round(float(value), 4)
+    if rounded == 0:
+        return "0"
+    return f"{rounded:g}"
+
+
+def build_fine_xy_scan_blocks(
+    center_x,
+    center_y,
+    center_z,
+    *,
+    step_mm=0.25,
+    grid_size=5,
+    spectrometer="300-400",
+    integration_time_ms=2500,
+    scans_avg=4,
+    smooth=0,
+    xtiming=3,
+):
+    """Build a complete NxN serpentine fine XY_SCAN sequence at fixed optimal Z (Geometry C).
+
+    Default Geometry C: 5x5 grid (25 points), step 0.25 mm (±0.50 mm around center),
+    serpentine pattern acquisition (MPV=2, 4 reps) followed by exact reverse
+    serpentine blank acquisition (MPV=1, 10 reps) to compensate temporal drift.
+    """
+    cx, cy, cz = _number(center_x), _number(center_y), _number(center_z)
+    step = _number(step_mm)
+    if cx is None or cy is None or cz is None:
+        raise ValueError("Finite center coordinates (x, y, z) are required")
+    if step is None or step <= 0 or step > 5.0:
+        raise ValueError("step_mm must be between 0 and 5.0 mm")
+    size = int(grid_size)
+    if size < 3 or size > 9 or size % 2 == 0:
+        raise ValueError("grid_size must be an odd integer between 3 and 9")
+
+    half_span = (size // 2) * step
+    start_x = max(0.0, round(cx - half_span, 4))
+    start_y = max(0.0, round(cy - half_span, 4))
+    fixed_z = max(0.0, round(cz, 4))
+
+    xs = [round(start_x + i * step, 4) for i in range(size)]
+    ys = [round(start_y + j * step, 4) for j in range(size)]
+
+    # Serpentine (boustrophedon) trajectory across Y rows to minimize backlash.
+    path = []
+    for row_idx, y_val in enumerate(ys):
+        row_xs = xs if row_idx % 2 == 0 else list(reversed(xs))
+        for x_val in row_xs:
+            path.append((x_val, y_val, fixed_z))
+
+    def _move_block(dx, dy, dz, note):
+        block = {
+            "name": "Move to XYZ point",
+            "type": "positioning",
+            "repetitions": "1",
+            "notes": note,
+        }
+        if abs(dx) > 1e-9:
+            block["relative_x_mm"] = _fmt_mm(dx)
+        if abs(dy) > 1e-9:
+            block["relative_y_mm"] = _fmt_mm(dy)
+        if abs(dz) > 1e-9:
+            block["relative_z_mm"] = _fmt_mm(dz)
+        return block
+
+    spec_common = {
+        "spectrometer": str(spectrometer),
+        "integration_time_ms": str(int(integration_time_ms)),
+        "scans_avg": str(int(scans_avg)),
+        "smooth": str(int(smooth)),
+        "xtiming": str(int(xtiming)),
+    }
+    frame_s = int(integration_time_ms) * int(scans_avg) / 1000.0
+    pattern_duration = str(max(10, round(frame_s * 4)))
+    blank_duration = str(max(10, round(frame_s * 10)))
+
+    blocks = [
+        {
+            "name": "XY prime pattern",
+            "type": "pump",
+            "pump_channel": "1,3,4",
+            "flow_rate_ml_min": "3.94,0.06,0.06",
+            "multiple_valve_position": "2",
+            "individual_valves": "2:0,3:1",
+            "repetitions": "1",
+            "duration_s": "180",
+            "notes": "Prime pattern route with operating flows",
+        },
+        {
+            "name": "Home XYZ axes",
+            "type": "home",
+            "repetitions": "1",
+            "notes": (
+                f"Home XYZ to (0, 0, 0) before moving to 5x5 fine grid start at "
+                f"Z={_fmt_mm(fixed_z)} mm"
+            ),
+        },
+        _move_block(
+            path[0][0],
+            path[0][1],
+            path[0][2],
+            f"Relative move from (0, 0, 0) to 5x5 fine grid start at Z={_fmt_mm(fixed_z)} mm",
+        ),
+        {
+            "name": "Dark reference",
+            "type": "measurement",
+            **spec_common,
+            "repetitions": "1",
+            "duration_s": "10",
+            "dark_correction": "0",
+            "notes": "Capture raw dark/reference spectrum",
+        },
+    ]
+
+    # Forward serpentine: pattern measurements (MPV=2, 4 reps)
+    for idx, (px, py, pz) in enumerate(path):
+        if idx > 0:
+            prev_x, prev_y, prev_z = path[idx - 1]
+            blocks.append(
+                _move_block(
+                    px - prev_x,
+                    py - prev_y,
+                    pz - prev_z,
+                    f"Fine XY pattern move to ({_fmt_mm(px)}, {_fmt_mm(py)}, {_fmt_mm(pz)}) mm",
+                )
+            )
+        blocks.append(
+            {
+                "name": "XY pattern measurement",
+                "type": "measurement",
+                "pump_channel": "1,3,4",
+                "flow_rate_ml_min": "3.94,0.06,0.06",
+                "multiple_valve_position": "2",
+                "individual_valves": "2:0,3:1",
+                **spec_common,
+                "repetitions": "4",
+                "duration_s": pattern_duration,
+                "dark_correction": "1",
+                "notes": f"Fine pattern at ({_fmt_mm(px)}, {_fmt_mm(py)}, {_fmt_mm(pz)}) mm",
+            }
+        )
+
+    # Blank wash transition at last pattern position
+    blocks.extend(
+        [
+            {
+                "name": "XY prepare blank wash",
+                "type": "pump",
+                "pump_channel": "3,1,4",
+                "flow_rate_ml_min": "4,3.94,0.06",
+                "individual_valves": "2:0,3:1",
+                "repetitions": "1",
+                "duration_s": "0",
+                "notes": "Increase L3 while MPV remains at pattern; retain L1 and L4",
+            },
+            {
+                "name": "XY blank wash",
+                "type": "pump",
+                "pump_channel": "3,1",
+                "flow_rate_ml_min": "4,1",
+                "multiple_valve_position": "1",
+                "individual_valves": "2:0,3:1",
+                "repetitions": "1",
+                "duration_s": "30",
+                "notes": "Select blank; reduce L1, stop L4, then wash",
+            },
+        ]
+    )
+
+    # Exact reverse serpentine: blank measurements (MPV=1, 10 reps)
+    rev_path = list(reversed(path))
+    for idx, (px, py, pz) in enumerate(rev_path):
+        if idx > 0:
+            prev_x, prev_y, prev_z = rev_path[idx - 1]
+            blocks.append(
+                _move_block(
+                    px - prev_x,
+                    py - prev_y,
+                    pz - prev_z,
+                    f"Fine XY blank move to ({_fmt_mm(px)}, {_fmt_mm(py)}, {_fmt_mm(pz)}) mm",
+                )
+            )
+        blocks.append(
+            {
+                "name": "XY blank measurement",
+                "type": "measurement",
+                "pump_channel": "3,1",
+                "flow_rate_ml_min": "0.06,3.94",
+                "multiple_valve_position": "1",
+                "individual_valves": "2:0,3:1",
+                **spec_common,
+                "repetitions": "10",
+                "duration_s": blank_duration,
+                "dark_correction": "1",
+                "notes": f"Fine blank at ({_fmt_mm(px)}, {_fmt_mm(py)}, {_fmt_mm(pz)}) mm",
+            }
+        )
+
+    return blocks, {
+        "grid_size": size,
+        "points_count": len(path),
+        "step_mm": step,
+        "z_mm": fixed_z,
+        "x_range_mm": [xs[0], xs[-1]],
+        "y_range_mm": [ys[0], ys[-1]],
+        "estimated_duration_min": round(
+            sum(float(b.get("duration_s") or 0) for b in blocks) / 60.0, 1
+        ),
+    }

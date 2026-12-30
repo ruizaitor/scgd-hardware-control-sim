@@ -22,7 +22,7 @@ from portal.remote_schedule.schema import (
     validate_identifier,
     validate_sequence_payload,
 )
-from portal.remote_schedule.store import RemoteScheduleStore
+from portal.remote_schedule.store import QueueChanged, RemoteScheduleStore, RemoteStoreUnavailable
 
 bp = Blueprint(
     "remote_schedule",
@@ -112,6 +112,7 @@ def serialize_command_for_session(command: dict[str, Any], session_id: str) -> d
     """Return a client-safe copy of a command without exposing raw session tokens."""
     sanitized = copy.deepcopy(command)
     origin_sid = sanitized.pop("origin_session_id", None)
+    sanitized.pop("expire_at", None)
     is_origin = bool(
         isinstance(session_id, str)
         and session_id
@@ -129,11 +130,47 @@ def serialize_command_for_session(command: dict[str, Any], session_id: str) -> d
     return sanitized
 
 
+@bp.errorhandler(RemoteStoreUnavailable)
+def firestore_unavailable(error):
+    return jsonify({"error": str(error)}), 503
+
+
 @bp.get("/api/remote-schedule/agents")
 @admin_required
 def list_agents():
     agents = get_store().list_agents()
     return jsonify({"agents": agents, "columns": SCHEDULE_BLOCK_COLUMNS})
+
+
+@bp.get("/api/remote-schedule/queue")
+@admin_required
+def get_queue():
+    try:
+        items = get_store().queue_summary(request.args.get("device_id"))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(commands=items)
+
+
+@bp.put("/api/remote-schedule/queue")
+@admin_required
+@csrf_required
+def reorder_queue():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error="Expected a queue order"), 400
+    try:
+        for field in ("expected", "order"):
+            if not isinstance(data.get(field), list):
+                raise ValueError("Expected two command ID lists")
+            for command_id in data[field]:
+                validate_identifier(command_id)
+        get_store().reorder_queue(data.get("device_id"), data["expected"], data["order"])
+    except QueueChanged as exc:
+        return jsonify(error=str(exc)), 409
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(ok=True)
 
 
 @bp.get("/api/remote-schedule/commands")
@@ -203,6 +240,73 @@ def create_command():
         device_id=validated["device_id"],
         sequence_name=validated["sequence_name"],
         blocks=validated["blocks"],
+        origin_session_id=session_id,
+        created_by=username,
+    )
+    return jsonify({"command": serialize_command_for_session(command, session_id)}), 201
+
+
+@bp.post("/api/remote-schedule/resume")
+@admin_required
+@csrf_required
+def resume_remote_sequence():
+    """Queue a remote Resume Sequence command preserving portable priming logic."""
+    session_id = str(session.get("remote_session_id") or "")
+    allowed, retry_after = _command_rate_limiter.allow(session_id or "anonymous")
+    if not allowed:
+        resp = jsonify(
+            {
+                "error": "Too many remote schedule commands launched. Please wait before retrying.",
+                "retry_after_seconds": retry_after,
+            }
+        )
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp, 429
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "JSON request body is required"}), 400
+    try:
+        device_id = validate_device_id(payload.get("device_id"))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    recovery_file = str(payload.get("recovery_file") or "").strip()
+    if (
+        not recovery_file
+        or "/" in recovery_file
+        or "\\" in recovery_file
+        or ".." in recovery_file
+        or not recovery_file.endswith(".json")
+        or len(recovery_file) > 180
+    ):
+        return jsonify({"error": "Valid recovery_file (.json filename) is required"}), 400
+
+    sequence_name = str(payload.get("sequence_name") or "Resumed Sequence").strip()[:160]
+    raw_total = payload.get("total_blocks", 1)
+    try:
+        total_blocks = max(1, min(500, int(raw_total)))
+    except (TypeError, ValueError):
+        return jsonify({"error": "total_blocks must be an integer"}), 400
+
+    resume_index: int | None = None
+    raw_step = payload.get("resume_step")
+    if raw_step is not None and str(raw_step).strip() != "":
+        try:
+            step_1based = int(raw_step)
+        except (TypeError, ValueError):
+            return jsonify({"error": "resume_step must be an integer >= 1"}), 400
+        if step_1based < 1 or step_1based > total_blocks:
+            return jsonify({"error": f"resume_step must be between 1 and {total_blocks}"}), 400
+        resume_index = step_1based - 1
+
+    username = str(session.get("username") or "admin")
+    command = get_store().create_resume_command(
+        device_id=device_id,
+        recovery_file=recovery_file,
+        sequence_name=sequence_name,
+        total_blocks=total_blocks,
+        resume_index=resume_index,
         origin_session_id=session_id,
         created_by=username,
     )
@@ -362,10 +466,15 @@ def get_remote_control_state():
     snap = fs_schema.device_ref(fs, canonical_id).get()
     data = (snap.to_dict() or {}) if getattr(snap, "exists", False) else {}
     rc = data.get("remote_control") if isinstance(data.get("remote_control"), dict) else {}
+    portable_enabled = bool(rc.get("portable_enabled", False))
+    portal_enabled = bool(rc.get("portal_enabled", False))
+    effective_enabled = portable_enabled and portal_enabled
     return jsonify(
         {
             "device_id": canonical_id,
-            "enabled": bool(rc.get("enabled", False)),
+            "portable_enabled": portable_enabled,
+            "portal_enabled": portal_enabled,
+            "enabled": effective_enabled,
             "updated_at_ms": rc.get("updated_at_ms"),
             "updated_by": rc.get("updated_by"),
         }
@@ -380,9 +489,20 @@ def set_remote_control_state():
     if not isinstance(payload, dict):
         return jsonify({"error": "JSON request body is required"}), 400
     device_id = str(payload.get("device_id") or "").strip()
-    enabled = payload.get("enabled")
-    if not device_id or not isinstance(enabled, bool):
-        return jsonify({"error": "device_id and boolean enabled are required"}), 400
+    if "portable_enabled" in payload:
+        return (
+            jsonify(
+                {
+                    "error": (
+                        "portable_enabled can only be modified physically from the portable unit"
+                    )
+                }
+            ),
+            403,
+        )
+    portal_enabled = payload.get("portal_enabled", payload.get("enabled"))
+    if not device_id or not isinstance(portal_enabled, bool):
+        return jsonify({"error": "device_id and boolean portal_enabled are required"}), 400
     from portal.cloud import clients as cloud
     from portal.cloud import firestore_schema as fs_schema
 
@@ -390,16 +510,37 @@ def set_remote_control_state():
     if fs is None:
         return jsonify({"error": "Firestore is unavailable"}), 503
     canonical_id = fs_schema.resolve_device_id(fs, device_id)
+    doc_ref = fs_schema.device_ref(fs, canonical_id)
+    snap = doc_ref.get()
+    existing = (snap.to_dict() or {}) if getattr(snap, "exists", False) else {}
+    existing_rc = (
+        existing.get("remote_control") if isinstance(existing.get("remote_control"), dict) else {}
+    )
+    portable_enabled = bool(existing_rc.get("portable_enabled", False))
+    effective_enabled = portable_enabled and portal_enabled
     now_ms = int(time.time() * 1000)
     updated_by = str(session.get("username") or "portal_admin")
     rc = {
-        "enabled": enabled,
+        "portal_enabled": portal_enabled,
+        "enabled": effective_enabled,
+        "portal_updated_at_ms": now_ms,
+        "portal_updated_by": updated_by,
         "updated_at_ms": now_ms,
         "updated_by": updated_by,
         "source": "portal",
     }
-    fs_schema.device_ref(fs, canonical_id).set({"remote_control": rc}, merge=True)
-    return jsonify({"device_id": canonical_id, **rc})
+    doc_ref.set({"remote_control": rc}, merge=True)
+    return jsonify(
+        {
+            "device_id": canonical_id,
+            "portable_enabled": portable_enabled,
+            "portal_enabled": portal_enabled,
+            "enabled": effective_enabled,
+            "updated_at_ms": now_ms,
+            "updated_by": updated_by,
+            "source": "portal",
+        }
+    )
 
 
 @bp.get("/api/remote-schedule/sequences")

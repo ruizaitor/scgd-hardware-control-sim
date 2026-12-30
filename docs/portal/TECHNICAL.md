@@ -1,7 +1,7 @@
 # Remote Portal
 
-For the equipment application and project index, see [README.md](README.md).
-For operator workflows, see [PORTAL_GUIDE.md](PORTAL_GUIDE.md).
+For the equipment application and project index, see [README.md](../../README.md).
+For operator workflows, see [PORTAL_GUIDE.md](GUIDE.md).
 Install portal dependencies with `pip install -r requirements-portal.txt`; the
 container uses the same file.
 
@@ -18,7 +18,9 @@ tooltips (`ⓘ`, `portal/static/metric-help.js`), and seven sidebar workspaces:
   time series.
 - **Spectrum Analysis:** full-width measurement table, pagination, XYZ filters,
   spectrum navigation and integrated-area time series.
-- **Position Scan:** XY execution discovery, duplicate review and spatial SNR analysis.
+- **Position Scan:** `XY_SCAN` / `XYZ_SCAN` execution discovery, duplicate review,
+  interactive `Max SNR vs Z` focus profile, spatial SNR analysis, and one-click
+  5×5 fine `XY_SCAN` sequence generation (`POST /api/position-scans/generate-fine-sequence`).
 - **Calibrations:** browse `CALIBRATION_CHRONOGRAM` executions, inspect configuration
   metadata and acquisition counts, review pulse windows, and save shared calibration
   adjustments. The selector includes only automatically verified or explicitly
@@ -76,14 +78,20 @@ instances. Review query jobs and table metadata before planning a migration.
   `expected_reference_run_id`, returning `409 Conflict` if another user updated the
   shared calibration). The UI asks for confirmation because changes apply to all
   emission lines.
-- **Experimental:** the saved reference calibration is selected automatically
-  (`selection_mode=saved_reference`) and its pulse centres, manual pulse feet,
-  excluded repetitions and fixed window W are inherited across emission lines.
-  `SAMPLE_CHRONOGRAM` executions are loaded from `analysis_sequences` when registered
-  and fall back to direct discovery in `device_configuration` when unverified.
-  Repetition toggles are available in the UI without modifying Firestore. Single-pulse
-  predictions report calibration-model standard uncertainty; multi-pulse summaries
-  display the descriptive mean and between-repetition SD.
+- **Quantification (formerly Experimental) & causal calibration linking:**
+  - **Causal calibration-sample linking rule (mandatory invariant):** every
+    `SAMPLE_CHRONOGRAM` is automatically linked to the **latest compatible calibration
+    acquired at or before that sample** (`cal.started_at_ms <= sample.started_at_ms`).
+    Acquiring a new calibration applies only to subsequent sample runs and **never**
+    retroactively changes how earlier samples were calibrated. Conversely, editing
+    and saving adjustments on an existing calibration (pulse centres, manual pulse
+    feet, excluded repetitions, or fixed window W) automatically updates **every
+    sample run linked to that calibration** across all emission lines, without
+    affecting any other calibration or the samples linked to other calibrations.
+  - `SAMPLE_CHRONOGRAM` executions are loaded from `sequences` / `analysis_sequences`
+    when registered and fall back to direct discovery in `device_configuration` when
+    unverified. Single-pulse predictions report calibration-model standard uncertainty;
+    multi-pulse summaries display the descriptive mean and between-repetition SD.
 - **Tuning:** drift thresholds are separated into intraday (10 % warning / 15 % failure)
   and interday (15 % / 25 %). Repeatability and reproducibility use one-way ANOVA
   variance components (`RSD_within`, `RSD_between`, F-test).
@@ -144,18 +152,24 @@ Generate a key and password hash locally (PowerShell):
 ### Remote Schedule Testing & portable bridge
 
 The portal provides a **Schedule Testing** workspace (`portal/remote_schedule/`).
-The desktop bridge is not currently confirmed as integrated into `main.py`; remote
-execution requires separate integration and validation before it can be assumed
-available on the Raspberry Pi:
+The portable UI starts disconnected. Enabling remote control starts the agent in
+`main.py`. Check pending orders before connecting because the agent can claim an
+existing order for its device ID immediately.
 
-- Uses Firestore collections `remote_device_agents` (heartbeats and saved sequences)
-  and `remote_schedule_commands` (command queue, live state, and plasma prompts) with
-  Server-Sent Events (`/api/remote-schedule/commands/<id>/events`) for real-time updates.
-- Plasma ON/OFF confirmation prompts are bound to the originating admin's
-  `origin_session_id` and are never shown on the Raspberry Pi screen during remote
-  execution; local execution on the Pi remains unchanged.
-- Integration instructions for the Raspberry Pi Tkinter interface (`GELP-dev-interfaz`)
-  are in [bridge/README_INTEGRACION_INTERFAZ.md](bridge/README_INTEGRACION_INTERFAZ.md).
+- The local and Cloud Run portals use the same Firestore queue when configured for
+  the same project and collections. The portal requires Firestore to acknowledge
+  the write before reporting a queued command.
+- The portable agent publishes heartbeats to `remote_device_agents` and consumes
+  `schedule_sequences`. The open Schedule Testing panel refreshes the agent
+  selector every ten seconds.
+- Command Stream shows the head of the target device's queue. Expand it to drag
+  pending sequences into execution order. Consecutive entries with the same name
+  appear as a group. Click a group to move one occurrence, or drag the whole
+  group. Alt + Up/Down moves a focused row. New submissions follow the existing
+  queue. If another client or the agent changes the queue during a move, the
+  panel reloads the current order.
+- Remote Schedule runs through the portable Schedule Testing executor. Its plasma
+  prompts are associated with the administrator session that submitted the command.
 
 ## Architecture
 
@@ -173,15 +187,19 @@ In simple terms:
 - The app joins both sources by `configuration_id`.
 
 The private interrupted-calibration worker and its Firestore notification are
-described in [calibration recovery](docs/CALIBRATION_RECOVERY.md).
+described in [calibration recovery](../instrument/RECOVERY.md).
 
 ## Spatial SNR analysis
 
 Open **Position Scan** in the sidebar and select a device and an available year. Its
-registered XY_SCAN executions appear automatically, newest first, independently of
+registered `XY_SCAN` and `XYZ_SCAN` executions appear automatically, newest first, independently of
 the dashboard date window. Years use the browser's local time zone. Select an execution
 and Cu (324.6–325.0 nm) or Mn (403.0–403.2 nm), then
-click **Calculate SNR map**. Changing the element reloads its wavelength window.
+click **Calculate SNR map**. Changing the element reloads its wavelength window. For
+multi-plane `XYZ_SCAN` runs, the workspace also renders an interactive **Focus profile · Max SNR
+vs Z (mm)** chart above the XY heatmap and allows administrators to generate a 5×5 serpentine
+fine `XY_SCAN` (`step 0.25 mm`, `±0.50 mm`, reverse blank path) centered on the optimal
+`(X*, Y*, Z*)` via `POST /api/position-scans/generate-fine-sequence`.
 
 - **Execution list:** the portal reads the `analysis_sequences` Firestore index,
   without querying BigQuery. It includes automatically verified and explicitly
@@ -259,4 +277,4 @@ The implementation is organized by function:
 The enabled Cloud Build trigger watches `main` in the remote repository. A
 local commit does not update the cloud: it must be pushed to the tracked remote
 (`origin` or the configured upstream), after which the build and deployment
-must succeed. See [deployment](docs/DEPLOYMENT.md) for the verified flow.
+must succeed. See [deployment](DEPLOYMENT.md) for the verified flow.

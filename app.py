@@ -48,6 +48,8 @@ def apply_security_headers(response):
         response.headers.setdefault("Cache-Control", "public, max-age=3600")
     if (
         not response.direct_passthrough
+        and not response.is_streamed
+        and (response.mimetype or "") != "text/event-stream"
         and "Content-Encoding" not in response.headers
         and 200 <= response.status_code < 300
         and "gzip" in request.headers.get("Accept-Encoding", "").lower()

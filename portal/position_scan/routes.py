@@ -3,14 +3,16 @@
 import hashlib
 import math
 import os
+import time
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, current_app, jsonify, request, session
 from google.cloud import firestore
 
 from portal.auth import admin_required, csrf_required
 from portal.cloud import firestore_schema as fs_schema
+from portal.cloud.cache import TTLCache
 from portal.measurements.elements import (
     ELEMENT_INTEGRATION_RANGES_NM,
     SPECTRAL_LINES,
@@ -20,6 +22,7 @@ from portal.measurements.months import selected_month_ranges
 from portal.position_scan.acquisitions import _run_start, load_scan
 from portal.position_scan.analysis import (
     build_area_review,
+    build_fine_xy_scan_blocks,
     build_inventory,
     calculate_scan,
     combine_general_snr,
@@ -61,6 +64,7 @@ def _deps():
 
 _scan_cache = {}
 _SCAN_CACHE_MAX_BYTES = 32 * 1024 * 1024
+_INVENTORY_CACHE = TTLCache(ttl_seconds=30.0, max_entries=64)
 
 
 def _scan_bytes(scan):
@@ -117,6 +121,8 @@ def _load_requested_scan(values):
         limits["wavelength_max"],
         configuration_ids=record["configuration_ids"],
         verified_acquisitions=record["verified_acquisitions"],
+        use_manifest_join=(record.get("manifest_location") == "bigquery"),
+        acquisition_count=record.get("acquisition_count"),
     )
     scan["registry_version"] = record["registry_version"]
     return scan
@@ -312,14 +318,26 @@ def position_scans():
 @bp.get("/api/position-scans/acquisitions")
 def position_scan_acquisitions():
     try:
-        scan = _get_or_load_scan(request.args, refresh=True)
-        return jsonify(
-            {
-                **build_inventory(scan),
-                "device_id": scan["device_id"],
-                "sequence_run_id": scan["sequence_run_id"],
-            }
+        refresh = request.args.get("refresh", "").strip().lower() in {"1", "true", "yes"}
+        scan = _get_or_load_scan(request.args, refresh=refresh)
+        cache_key = (
+            id(_deps()["firestore_client"]()),
+            scan["device_id"],
+            scan["sequence_run_id"],
+            _scan_element(request.args),
+            scan.get("registry_version"),
         )
+        if not refresh:
+            hit, cached_payload = _INVENTORY_CACHE.get(cache_key)
+            if hit and cached_payload is not None:
+                return jsonify(cached_payload)
+        payload = {
+            **build_inventory(scan),
+            "device_id": scan["device_id"],
+            "sequence_run_id": scan["sequence_run_id"],
+        }
+        _INVENTORY_CACHE.set(cache_key, payload)
+        return jsonify(payload)
     except Exception as exc:
         return _scan_error(exc)
 
@@ -334,6 +352,16 @@ def position_scan_calculate():
         can_save = element == GENERAL_OPTION or bool(
             resolve_spectral_line(element)[1].get("primary")
         )
+        auto_fine = None
+        if element == GENERAL_OPTION and session.get("role") == "admin":
+            auto_fine = _maybe_auto_save_fine_xy_sequence(
+                _deps()["firestore_client"](),
+                scan["device_id"],
+                scan["sequence_run_id"],
+                result,
+                updated_by=str(session.get("username") or "portal_admin"),
+                source="portal_auto_general_snr",
+            )
         return jsonify(
             {
                 **result,
@@ -344,6 +372,7 @@ def position_scan_calculate():
                 "can_save_optimal": can_save,
                 "negative_area_warning_threshold": threshold,
                 "registry_version": scan["registry_version"],
+                **({"auto_fine_sequence": auto_fine} if auto_fine else {}),
             }
         )
     except Exception as exc:
@@ -416,7 +445,24 @@ def position_scan_save_optimal_position():
             entry,
             registry_version,
         )
-        return jsonify({"saved": True, "element": storage_key, **entry})
+        auto_fine = None
+        if element == GENERAL_OPTION:
+            auto_fine = _maybe_auto_save_fine_xy_sequence(
+                _deps()["firestore_client"](),
+                device_id,
+                run_id,
+                result,
+                updated_by=str(session.get("username") or "portal_admin"),
+                source="portal_auto_general_snr",
+            )
+        return jsonify(
+            {
+                "saved": True,
+                "element": storage_key,
+                **entry,
+                **({"auto_fine_sequence": auto_fine} if auto_fine else {}),
+            }
+        )
     except Exception as exc:
         return _scan_error(exc)
 
@@ -453,5 +499,127 @@ def position_scan_areas():
                 scan, float(limits["wavelength_min"]), float(limits["wavelength_max"]), excluded
             )
         )
+    except Exception as exc:
+        return _scan_error(exc)
+
+
+def _scan_sequence_name(run_id: str) -> str:
+    parts = str(run_id or "").split("|")
+    return parts[1] if len(parts) == 4 else ""
+
+
+def _save_fine_xy_sequence(
+    fs,
+    device_id: str,
+    center: dict,
+    *,
+    step_mm=0.25,
+    grid_size=5,
+    sequence_name: str = "FINE_XY_SCAN",
+    updated_by: str = "portal_admin",
+    source: str = "portal_fine_xy_generator",
+    source_run_id: str | None = None,
+) -> dict:
+    blocks, summary = build_fine_xy_scan_blocks(
+        center.get("x"),
+        center.get("y"),
+        center.get("z"),
+        step_mm=step_mm,
+        grid_size=grid_size,
+    )
+    canonical_id = fs_schema.resolve_device_id(fs, device_id)
+    doc_id = hashlib.sha256(sequence_name.encode("utf-8")).hexdigest()[:24]
+    now_ms = int(time.time() * 1000)
+    doc_data = {
+        "sequence_id": doc_id,
+        "sequence_name": sequence_name,
+        "device_id": canonical_id,
+        "block_count": len(blocks),
+        "blocks": blocks,
+        "updated_at_ms": now_ms,
+        "updated_by": str(updated_by or "portal_admin"),
+        "source": source,
+        "geometry": summary,
+        **({"source_run_id": source_run_id} if source_run_id else {}),
+    }
+    fs_schema.saved_sequences_collection(fs, canonical_id).document(doc_id).set(
+        doc_data, merge=True
+    )
+    return {
+        "saved": True,
+        "device_id": canonical_id,
+        "sequence_name": sequence_name,
+        "block_count": len(blocks),
+        **summary,
+    }
+
+
+def _maybe_auto_save_fine_xy_sequence(
+    fs,
+    device_id: str,
+    run_id: str,
+    result: dict,
+    *,
+    updated_by: str = "portal_admin",
+    source: str = "portal_auto_general_snr",
+) -> dict | None:
+    if fs is None or _scan_sequence_name(run_id) not in {"XYZ_SCAN", "XY_SCAN"}:
+        return None
+    best_positions = result.get("best_positions") or []
+    best_snr = result.get("best_snr")
+    if not best_positions or not isinstance(best_snr, (int, float)) or not math.isfinite(best_snr):
+        return None
+    try:
+        return _save_fine_xy_sequence(
+            fs,
+            device_id,
+            best_positions[0],
+            sequence_name="FINE_XY_SCAN",
+            updated_by=updated_by,
+            source=source,
+            source_run_id=run_id,
+        )
+    except Exception:
+        current_app.logger.warning(
+            "Auto-generation of FINE_XY_SCAN failed for %s", run_id, exc_info=True
+        )
+        return None
+
+
+@bp.post("/api/position-scans/generate-fine-sequence")
+@admin_required
+@csrf_required
+def generate_fine_xy_sequence():
+    """Generate and save a 5x5 fine XY_SCAN (Geometry C) centered on optimal (x, y, z)."""
+    try:
+        values = request.get_json(silent=True)
+        if not isinstance(values, dict):
+            raise ValueError("A JSON object is required")
+        device_id = str(values.get("device_id") or "").strip()
+        if not device_id:
+            raise ValueError("device_id is required")
+        center = values.get("center")
+        if not isinstance(center, dict):
+            raise ValueError("center {x, y, z} is required")
+        step_mm = values.get("step_mm", 0.25)
+        grid_size = values.get("grid_size", 5)
+        sequence_name = str(values.get("sequence_name") or "FINE_XY_SCAN").strip() or "FINE_XY_SCAN"
+        if sequence_name not in {"FINE_XY_SCAN", "XY_SCAN", "XYZ_SCAN"}:
+            raise ValueError("sequence_name must be FINE_XY_SCAN, XY_SCAN, or XYZ_SCAN")
+
+        fs = _deps()["firestore_client"]()
+        if fs is None:
+            return jsonify({"error": "Firestore is unavailable"}), 503
+        saved = _save_fine_xy_sequence(
+            fs,
+            device_id,
+            center,
+            step_mm=step_mm,
+            grid_size=grid_size,
+            sequence_name=sequence_name,
+            updated_by=str(session.get("username") or "portal_admin"),
+            source="portal_fine_xy_generator",
+        )
+        return jsonify(saved), 201
     except Exception as exc:
         return _scan_error(exc)

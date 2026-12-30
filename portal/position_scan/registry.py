@@ -7,7 +7,7 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 
 from portal.cloud import firestore_schema as fs_schema
 from portal.measurements.months import selected_snapshots
-from portal.position_scan.acquisitions import _device, _run_start
+from portal.position_scan.acquisitions import POSITION_SCAN_SEQUENCES, _device, _run_start
 
 COLLECTION = "analysis_sequences"
 ELIGIBLE_STATUSES = {"verified", "reviewed"}
@@ -34,12 +34,21 @@ def _record(snapshot, device_id, allowed_devices=None):
     started = _run_start(run_id, device_id, allowed_devices=allowed)
     ids = data.get("configuration_ids")
     acquisitions = data.get("verified_acquisitions")
+    manifest_in_bq = data.get("manifest_location") == "bigquery"
+    acq_count = data.get("acquisition_count")
     verification = data.get("verification")
     status = data.get("status")
+    if manifest_in_bq:
+        acquisitions = []
+    has_manifest = (
+        type(acq_count) is int and acq_count > 0
+        if manifest_in_bq
+        else isinstance(acquisitions, list) and bool(acquisitions)
+    )
     if (
         snapshot.id != registry_id(run_id)
         or data.get("device_id") not in allowed
-        or data.get("sequence_name") != "XY_SCAN"
+        or data.get("sequence_name") not in POSITION_SCAN_SEQUENCES
         or status not in ELIGIBLE_STATUSES
         or (status == "verified" and verification != "complete_points_sha256")
         or (
@@ -58,29 +67,32 @@ def _record(snapshot, device_id, allowed_devices=None):
             for cid in ids
         )
         or len(ids) != len(set(ids))
-        or not isinstance(acquisitions, list)
-        or not acquisitions
+        or not has_manifest
     ):
         raise ValueError("Invalid or unapproved sequence registry entry")
     pairs = set()
-    for entry in acquisitions:
-        if not isinstance(entry, dict):
-            raise ValueError("Invalid verified acquisition")
-        cid, timestamp = entry.get("configuration_id"), entry.get("timestamp")
-        if cid not in ids or type(timestamp) is not int or not 0 < timestamp < 10**13:
-            raise ValueError("Invalid verified acquisition")
-        if (cid, timestamp) in pairs:
-            raise ValueError("Duplicate verified acquisition")
-        pairs.add((cid, timestamp))
+    if isinstance(acquisitions, list) and acquisitions:
+        for entry in acquisitions:
+            if not isinstance(entry, dict):
+                raise ValueError("Invalid verified acquisition")
+            cid, timestamp = entry.get("configuration_id"), entry.get("timestamp")
+            if cid not in ids or type(timestamp) is not int or not 0 < timestamp < 10**13:
+                raise ValueError("Invalid verified acquisition")
+            if (cid, timestamp) in pairs:
+                raise ValueError("Duplicate verified acquisition")
+            pairs.add((cid, timestamp))
     return {
         "sequence_run_id": run_id,
+        "sequence_name": data["sequence_name"],
         "device_id": device_id,
         "started_at_ms": started,
         "started_at": datetime.fromtimestamp(started / 1000, UTC).isoformat(),
         "configuration_ids": ids,
-        "verified_acquisitions": acquisitions,
+        "verified_acquisitions": acquisitions or [],
+        "acquisition_count": acq_count if type(acq_count) is int else len(acquisitions or ()),
         "configuration_count": len(ids),
         "status": data["status"],
+        "manifest_location": data.get("manifest_location"),
         "registry_version": _version(snapshot),
     }
 

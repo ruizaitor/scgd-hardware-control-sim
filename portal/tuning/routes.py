@@ -139,6 +139,15 @@ def _valid_registry_record(snapshot, device_id, allowed_names, allowed_devices=N
     )
     ids = data.get("configuration_ids")
     pairs = data.get("verified_acquisitions")
+    manifest_in_bq = data.get("manifest_location") == "bigquery"
+    acq_count = data.get("acquisition_count")
+    if manifest_in_bq:
+        pairs = []
+    has_manifest = (
+        type(acq_count) is int and acq_count > 0
+        if manifest_in_bq
+        else isinstance(pairs, list) and bool(pairs)
+    )
     if (
         snapshot.id != hashlib.sha256(run.encode("utf-8")).hexdigest()
         or data.get("device_id") not in allowed
@@ -150,8 +159,7 @@ def _valid_registry_record(snapshot, device_id, allowed_names, allowed_devices=N
         or (status == "reviewed" and not valid_reviewed)
         or not isinstance(ids, list)
         or not ids
-        or not isinstance(pairs, list)
-        or not pairs
+        or not has_manifest
     ):
         return None
     return {
@@ -160,7 +168,10 @@ def _valid_registry_record(snapshot, device_id, allowed_names, allowed_devices=N
         "started_at_ms": started,
         "started_at": datetime.fromtimestamp(started / 1000, UTC).isoformat(),
         "configuration_ids": ids,
-        "verified_acquisitions": pairs,
+        "verified_acquisitions": pairs or [],
+        "manifest_location": data.get("manifest_location"),
+        "acquisition_count": acq_count,
+        "registry_version": getattr(snapshot, "update_time", None),
         "status": status,
         "is_test_mode": seq_name == "CALIBRATION_CHRONOGRAM",
     }
@@ -188,6 +199,7 @@ def _run_summary_from_configs(run_entry, cfg_map):
     primary = cfg_map.get(primary_cid, {}) if primary_cid else {}
 
     return {
+        "manifest_record": run_entry if run_entry.get("manifest_location") == "bigquery" else None,
         "sequence_run_id": run_entry["sequence_run_id"],
         "sequence_name": run_entry["sequence_name"],
         "started_at_ms": run_entry["started_at_ms"],
@@ -601,17 +613,93 @@ def tuning_evaluate():
         if not re.fullmatch(r"`[A-Za-z0-9_.:-]+`", table):
             raise ValueError("Invalid measurements table identifier")
 
-        by_config = _fetch_spectra_for_configs(bq_client, table, all_cids, w_min, w_max)
+        direct_cids = [
+            cid
+            for entry in run_entries
+            if not entry.get("manifest_record")
+            for cid in entry["pattern_cids"] + entry["blank_cids"]
+        ]
+        by_config = _fetch_spectra_for_configs(bq_client, table, direct_cids, w_min, w_max)
+
+        manifest_entries = [entry for entry in run_entries if entry.get("manifest_record")]
+        manifest_by_run = {}
+        if manifest_entries:
+            manifest_table = cloud._manifest_table_id(bq_client)
+            run_ids = sorted({entry["sequence_run_id"] for entry in manifest_entries})
+            manifest_cids = sorted(
+                {
+                    cid
+                    for entry in manifest_entries
+                    for cid in entry["pattern_cids"] + entry["blank_cids"]
+                }
+            )
+            if run_ids and manifest_cids:
+                batch_sql = f"""
+                    SELECT
+                        m.sequence_run_id,
+                        source.timestamp,
+                        source.configuration_id,
+                        ARRAY(
+                            SELECT w
+                            FROM UNNEST(source.wavelengths) AS w WITH OFFSET idx
+                            WHERE w BETWEEN @wl_min AND @wl_max
+                            ORDER BY idx
+                        ) AS wavelengths,
+                        ARRAY(
+                            SELECT source.intensities[OFFSET(idx)]
+                            FROM UNNEST(source.wavelengths) AS w WITH OFFSET idx
+                            WHERE w BETWEEN @wl_min AND @wl_max
+                            ORDER BY idx
+                        ) AS intensities
+                    FROM (
+                        SELECT DISTINCT sequence_run_id, configuration_id, timestamp
+                        FROM {manifest_table}
+                        WHERE sequence_run_id IN UNNEST(@sequence_run_ids)
+                          AND configuration_id IN UNNEST(@configuration_ids)
+                    ) AS m
+                    INNER JOIN {table} AS source
+                      ON source.configuration_id = m.configuration_id
+                     AND source.timestamp = m.timestamp
+                    WHERE source.configuration_id IN UNNEST(@configuration_ids)
+                    ORDER BY m.sequence_run_id ASC, source.timestamp ASC,
+                             source.configuration_id ASC
+                """
+                batch_cfg = bigquery.QueryJobConfig(
+                    query_parameters=[
+                        bigquery.ArrayQueryParameter("sequence_run_ids", "STRING", run_ids),
+                        bigquery.ArrayQueryParameter("configuration_ids", "STRING", manifest_cids),
+                        bigquery.ScalarQueryParameter("wl_min", "FLOAT64", float(w_min) - 0.5),
+                        bigquery.ScalarQueryParameter("wl_max", "FLOAT64", float(w_max) + 0.5),
+                    ]
+                )
+                for row in bq_client.query(batch_sql, job_config=batch_cfg).result(page_size=250):
+                    rid = str(row["sequence_run_id"])
+                    cid = str(row["configuration_id"])
+                    ts = int(row["timestamp"])
+                    spectrum = extract_spectrum_band(row, w_min, w_max)
+                    manifest_by_run.setdefault(rid, {}).setdefault(cid, []).append(
+                        {
+                            "measurement_id": f"{cid}:{ts}",
+                            "configuration_id": cid,
+                            "timestamp": ts,
+                            "spectrum": spectrum,
+                        }
+                    )
 
         analyzed_runs = []
         skipped_empty = 0
         for entry in run_entries:
+            run_spectra = (
+                manifest_by_run.get(entry["sequence_run_id"], {})
+                if entry.get("manifest_record")
+                else by_config
+            )
             pat_meas = []
             for cid in entry["pattern_cids"]:
-                pat_meas.extend(by_config.get(cid, []))
+                pat_meas.extend(run_spectra.get(cid, []))
             blk_meas = []
             for cid in entry["blank_cids"]:
-                blk_meas.extend(by_config.get(cid, []))
+                blk_meas.extend(run_spectra.get(cid, []))
 
             if entry["is_test_mode"] and pat_meas:
                 pat_meas = _pick_peak_four_spectra(pat_meas, w_min, w_max)

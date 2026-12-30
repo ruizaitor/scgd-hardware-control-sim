@@ -23,6 +23,7 @@ SEQUENCES_SUBCOLLECTION = "sequences"
 RECOVERY_REQUESTS_SUBCOLLECTION = "recovery_requests"
 COMMANDS_SUBCOLLECTION = "commands"
 SAVED_SEQUENCES_SUBCOLLECTION = "saved_sequences"
+PULSE_SUMMARIES_SUBCOLLECTION = "pulse_summaries"
 
 
 def is_v2_client(fs_client: Any) -> bool:
@@ -68,6 +69,14 @@ def commands_collection(fs_client: Any, device_id: str) -> Any:
 
 def saved_sequences_collection(fs_client: Any, device_id: str) -> Any:
     return device_ref(fs_client, device_id).collection(SAVED_SEQUENCES_SUBCOLLECTION)
+
+
+def pulse_summaries_collection(fs_client: Any, device_id: str, sequence_run_id: str) -> Any:
+    return (
+        sequences_collection(fs_client, device_id)
+        .document(sequence_doc_id(sequence_run_id))
+        .collection(PULSE_SUMMARIES_SUBCOLLECTION)
+    )
 
 
 def list_device_docs(fs_client: Any) -> list[dict[str, Any]]:

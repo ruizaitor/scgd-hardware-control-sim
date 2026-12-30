@@ -4,7 +4,7 @@
 
 This public repository brings together:
 1. The **backend services** of the GELP laboratory portal (`app.py`, `portal/`, `bridge/`, and Google Cloud deployment/security files).
-2. The **complete technical documentation** of the GELP system (`docs/`, `PORTAL.md`, `PORTAL_GUIDE.md`, `UI_GUIDE.md`).
+2. The **complete technical documentation** of the GELP system (`docs/portal/`, `docs/instrument/`, `docs/analysis/`).
 3. A **hardware-free desktop simulator** (`main.py`, `gelp/`) that mirrors the Tkinter instrument-control interface without physical hardware or cloud credentials.
 
 > **Note:** The web frontend (`templates/` and `static/` assets) is intentionally omitted from this repository. To explore the interactive web interface and live laboratory views, open the **[GELP LAB Portal](https://lab-portal-474692018619.europe-west1.run.app/)**.
@@ -35,11 +35,11 @@ Web Portal (Cloud Run) ──► Flask Backend API ─────────�
 | Service | Purpose | Configuration / Files |
 | :--- | :--- | :--- |
 | **Cloud Run (`lab-portal`)** | Hosts the Flask + Gunicorn portal backend (`1 vCPU`, `512 MiB`, concurrency `16`). | `Dockerfile`, `cloudbuild.yaml`, `app.py` |
-| **BigQuery (`gelp_lab.measurements`)** | Nested v2 measurement store (1 row per spectrum with `wavelengths[]` / `intensities[]`, clustered by `configuration_id, timestamp`). | `portal/cloud/clients.py`, `docs/CLOUD_DATA_ARCHITECTURE.md` |
-| **Cloud Firestore (v2)** | Hierarchical device store (`devices/{device_id}/configurations`, `sequences`, `saved_sequences`, `commands`, `recovery_requests`) and live state. | `portal/cloud/firestore_schema.py`, `firestore.rules`, `firestore.indexes.json` |
+| **BigQuery (`gelp_lab.measurements`, `sequence_manifests`)** | Nested v2 measurement store (1 row per spectrum with `wavelengths[]` / `intensities[]`, clustered by `configuration_id, timestamp`) and immutable sequence manifests. | `portal/cloud/clients.py`, `docs/portal/CLOUD_DATA.md` |
+| **Cloud Firestore (v2)** | Hierarchical device store (`devices/{device_id}/configurations`, `sequences`, `saved_sequences`, `schedule_sequences`, `recovery_requests`) and live state. | `portal/cloud/firestore_schema.py`, `firestore.rules`, `firestore.indexes.json` |
 | **Cloud Build & Artifact Registry** | Automated build and deployment pipeline from `main`, including `firestore.rules` publishing. | `cloudbuild.yaml`, `firebase.json` |
 | **Secret Manager & IAM** | Injects admin secrets at runtime and isolates Guest/non-admin reads via a dedicated read-only service account (`PORTAL_VIEWER_SERVICE_ACCOUNT`). | `portal/auth.py`, `portal/cloud/clients.py` |
-| **Calibration Recovery Worker** | Private Cloud Run worker triggered by Eventarc (`calibration-recovery-v2`) to recover interrupted calibrations. | `portal/calibrations/recovery.py`, `docs/CALIBRATION_RECOVERY.md` |
+| **Calibration Recovery Worker** | Private Cloud Run worker triggered by Eventarc (`calibration-recovery-v2`) to recover interrupted calibrations. | `portal/calibrations/recovery.py`, `docs/instrument/RECOVERY.md` |
 
 ### Backend API Modules (`app.py`, `portal/`, `bridge/`)
 
@@ -55,7 +55,7 @@ Web Portal (Cloud Run) ──► Flask Backend API ─────────�
 | **`portal/calibrations/`** | `CALIBRATION_CHRONOGRAM` analysis, pulse-window/foot detection, weighted least-squares (WLS) regression, and shared Firestore overrides. |
 | **`portal/experimental/`** | `SAMPLE_CHRONOGRAM` quantification against saved calibration references, dilution/flow checks, and uncertainty/QC metrics. |
 | **`portal/tuning/`** | Intraday and interday drift monitoring, SNR checks, and one-way ANOVA repeatability/reproducibility. |
-| **`portal/remote_schedule/`** | Admin-only remote sequence queue, Server-Sent Events (SSE) stream, and exclusive plasma ON/OFF confirmation prompts. |
+| **`portal/remote_schedule/` & `portal/queue_order.py`** | Admin-only remote sequence queue (`schedule_sequences`), deterministic queue ordering, Server-Sent Events (SSE) stream, and exclusive plasma ON/OFF confirmation prompts. |
 | **`bridge/`** | Firestore remote-schedule and plasma-prompt bridge adapters for the portable Raspberry Pi instrument. |
 
 ---
@@ -67,6 +67,7 @@ scgd-hardware-control-sim/
 ├── app.py                        # Flask backend entry point (API + /health)
 ├── portal/                       # Backend API blueprints, analytics & cloud clients (no frontend)
 │   ├── auth.py
+│   ├── queue_order.py
 │   ├── cloud/
 │   ├── devices/
 │   ├── measurements/
@@ -121,7 +122,7 @@ python -m unittest discover -s tests -v
 pip install -r requirements-portal.txt
 ```
 
-Running the backend against Google Cloud requires `BIGQUERY_PROJECT`, `PORTAL_SECRET_KEY`, and admin/viewer configuration as documented in [PORTAL.md](PORTAL.md).
+Running the backend against Google Cloud requires `BIGQUERY_PROJECT`, `PORTAL_SECRET_KEY`, and admin/viewer configuration as documented in [docs/portal/TECHNICAL.md](docs/portal/TECHNICAL.md).
 
 ---
 
@@ -129,13 +130,13 @@ Running the backend against Google Cloud requires `BIGQUERY_PROJECT`, `PORTAL_SE
 
 - **[Web Portal (Live)](https://lab-portal-474692018619.europe-west1.run.app/)**
 - **[Documentation Index](docs/README.md)**
-- **[Cloud Data Architecture (BigQuery v2 & Firestore v2)](docs/CLOUD_DATA_ARCHITECTURE.md)**
-- **[System Architecture & Data Flow](docs/ARCHITECTURE.md)**
-- **[Portal Technical Notes](PORTAL.md)** & **[Portal Guide](PORTAL_GUIDE.md)**
-- **[Deployment & Cloud Run](docs/DEPLOYMENT.md)**
-- **[Firestore Guide](docs/FIRESTORE_GUIDE.md)** & **[BigQuery Guide](docs/BIGQUERY_GUIDE.md)**
-- **[Instrument UI Guide](UI_GUIDE.md)**, **[Setup](docs/SETUP.md)** & **[Operations](docs/OPERATIONS.md)**
-- **[Bridge Integration Notes](bridge/README_INTEGRACION_INTERFAZ.md)**
+- **[Cloud Data Architecture (BigQuery v2 & Firestore v2)](docs/portal/CLOUD_DATA.md)**
+- **[Portal Technical Notes](docs/portal/TECHNICAL.md)** & **[Portal Guide](docs/portal/GUIDE.md)**
+- **[Deployment & Cloud Run](docs/portal/DEPLOYMENT.md)**
+- **[Chronograms & Analysis](docs/analysis/CHRONOGRAMS.md)** & **[Development](docs/analysis/DEVELOPMENT.md)**
+- **[Instrument UI Guide](docs/instrument/UI_GUIDE.md)**, **[Setup](docs/instrument/SETUP.md)** & **[Operations](docs/instrument/OPERATIONS.md)**
+- **[Hydraulics](docs/instrument/HYDRAULICS.md)** & **[Recovery](docs/instrument/RECOVERY.md)**
+- **[Remote Bridge Integration](docs/instrument/REMOTE_BRIDGE.md)**
 
 ---
 

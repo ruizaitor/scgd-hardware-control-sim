@@ -65,10 +65,28 @@ def _parameters():
     return payload
 
 
+def _acquisition_filter(client, record, accepted):
+    configuration_ids = sorted({item["configuration_id"] for item in accepted})
+    if record.get("manifest_location") == "bigquery":
+        source = cloud.sequence_manifest_source(client)
+        params = [
+            bigquery.ScalarQueryParameter("sequence_run_id", "STRING", record["sequence_run_id"]),
+            bigquery.ArrayQueryParameter("configuration_ids", "STRING", configuration_ids),
+        ]
+    else:
+        source = "UNNEST(@accepted)"
+        params = registry._accepted_params(configuration_ids, accepted)
+    predicate = f"""EXISTS (SELECT 1 FROM {source} AS entry
+        WHERE entry.configuration_id = source.configuration_id
+          AND entry.timestamp = source.timestamp)"""
+    return predicate, params
+
+
 def _start_job(client, record, accepted):
     table = cloud._measurements_table_id(client)
     if not re.fullmatch(r"`[A-Za-z0-9_.:-]+`", table):
         raise ValueError("Invalid measurement table")
+    predicate, params = _acquisition_filter(client, record, accepted)
     sql = f"""SELECT
             source.timestamp,
             source.configuration_id,
@@ -76,15 +94,9 @@ def _start_job(client, record, accepted):
             source.intensities
         FROM {table} AS source
         WHERE source.configuration_id IN UNNEST(@configuration_ids)
-          AND EXISTS (SELECT 1 FROM UNNEST(@accepted) AS entry
-              WHERE entry.configuration_id=source.configuration_id
-                AND entry.timestamp=source.timestamp)
+          AND {predicate}
         ORDER BY source.timestamp, source.configuration_id"""
-    config = bigquery.QueryJobConfig(
-        query_parameters=registry._accepted_params(
-            sorted({item["configuration_id"] for item in accepted}), accepted
-        )
-    )
+    config = bigquery.QueryJobConfig(query_parameters=params)
     return client.query(sql, job_config=config)
 
 
@@ -146,12 +158,21 @@ def _ordered(
             and not isinstance(config.get("integration_time_ms"), bool)
             and math.isclose(float(config["integration_time_ms"]), time, rel_tol=0, abs_tol=1e-9)
         }
+    if not allowed:
+        return []
+    entries = record.get("verified_acquisitions") or []
+    if record.get("manifest_location") == "bigquery":
+        expected_count = (
+            record.get("acquisition_count") if allowed == set(record["configuration_ids"]) else None
+        )
+        entries = cloud.load_sequence_manifest(
+            cloud.get_bigquery_client(),
+            record["sequence_run_id"],
+            allowed,
+            expected_count=expected_count,
+        )
     return sorted(
-        (
-            entry
-            for entry in record["verified_acquisitions"]
-            if entry["configuration_id"] in allowed
-        ),
+        (entry for entry in entries if entry["configuration_id"] in allowed),
         key=lambda entry: (entry["timestamp"], entry["configuration_id"]),
     )
 
@@ -206,13 +227,18 @@ def available_periods():
                     filter=FieldFilter("device_id", "==", device)
                 )
             )
-            for doc in configs.stream():
+            cfg_stream = (
+                configs.select(["device_id", "sequence_run_id", "metadata"])
+                if hasattr(configs, "select")
+                else configs
+            )
+            for doc in cfg_stream.stream():
                 data = doc.to_dict() or {}
                 metadata = data.get("metadata") or {}
                 if (
                     data.get("device_id") not in allowed
                     or not isinstance(metadata, dict)
-                    or metadata.get("measurement_type") != "chronogram"
+                    or metadata.get("measurement_type") not in {None, "", "chronogram"}
                 ):
                     continue
                 try:
@@ -343,7 +369,20 @@ def sample_runs():
                 filter=FieldFilter("sequence_run_id", "<", f"{prefix}{end}|")
             )
         pending = {}
-        for doc in configs_query.stream():
+        cfg_stream = (
+            configs_query.select(
+                [
+                    "device_id",
+                    "sequence_run_id",
+                    "metadata",
+                    "integration_time_ms",
+                    "dark_correction",
+                ]
+            )
+            if hasattr(configs_query, "select")
+            else configs_query
+        )
+        for doc in cfg_stream.stream():
             config = doc.to_dict() or {}
             run_id = config.get("sequence_run_id")
             meta = config.get("metadata") or {}
@@ -351,7 +390,8 @@ def sample_runs():
                 config.get("device_id") not in allowed
                 or run_id in registered_ids
                 or not isinstance(meta, dict)
-                or meta.get("measurement_type") != "chronogram"
+                or meta.get("measurement_type") not in {None, "", "chronogram"}
+                or config.get("dark_correction") is False
             ):
                 continue
             try:
@@ -666,6 +706,7 @@ def _start_band_areas_job(client, record, accepted, ranges):
     if not re.fullmatch(r"`[A-Za-z0-9_.:-]+`", table):
         raise ValueError("Invalid measurement table")
     margin_nm = 0.5
+    predicate, params = _acquisition_filter(client, record, accepted)
     sql = f"""SELECT
             source.timestamp,
             source.configuration_id,
@@ -689,14 +730,8 @@ def _start_band_areas_job(client, record, accepted, ranges):
             ) AS intensities
         FROM {table} AS source
         WHERE source.configuration_id IN UNNEST(@configuration_ids)
-          AND EXISTS (SELECT 1 FROM UNNEST(@accepted) AS entry
-              WHERE entry.configuration_id=source.configuration_id
-                AND entry.timestamp=source.timestamp)
+          AND {predicate}
         ORDER BY source.timestamp, source.configuration_id"""
-    params = registry._accepted_params(
-        {cid: {} for cid in record["configuration_ids"]},
-        accepted,
-    )
     params.append(
         bigquery.ArrayQueryParameter(
             "band_bounds",

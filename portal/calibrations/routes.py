@@ -20,11 +20,15 @@ from portal.calibrations.analysis import (
     analyze_calibration_chronogram,
 )
 from portal.calibrations.overrides import (
+    build_pulse_summary_points,
+    build_wls_summary,
     load_calibration_adjustment,
     load_calibration_adjustments_batch,
+    load_pulse_summary,
     load_reference_calibration,
     sanitize_adjustment_payload,
     save_calibration_adjustment,
+    save_pulse_summary,
 )
 from portal.cloud import clients as cloud
 from portal.cloud import firestore_schema as fs_schema
@@ -138,6 +142,8 @@ def _registry_record(snapshot, device_id, allowed_devices=None):
     if not isinstance(run, str):
         raise ValueError("Invalid calibration execution ID")
     ids, pairs = data.get("configuration_ids"), data.get("verified_acquisitions")
+    manifest_in_bq = data.get("manifest_location") == "bigquery"
+    acq_count = data.get("acquisition_count")
     status, verification = data.get("status"), data.get("verification")
     valid_verified = status == "verified" and verification in {
         "complete_points_sha256",
@@ -147,6 +153,13 @@ def _registry_record(snapshot, device_id, allowed_devices=None):
         status == "reviewed"
         and isinstance(verification, dict)
         and verification.get("method") == "manual_historical_review"
+    )
+    if manifest_in_bq:
+        pairs = []
+    has_manifest = (
+        type(acq_count) is int and acq_count > 0
+        if manifest_in_bq
+        else isinstance(pairs, list) and bool(pairs)
     )
     if (
         snapshot.id != hashlib.sha256(run.encode("utf-8")).hexdigest()
@@ -164,23 +177,23 @@ def _registry_record(snapshot, device_id, allowed_devices=None):
             for cid in ids
         )
         or len(set(ids)) != len(ids)
-        or not isinstance(pairs, list)
-        or not pairs
+        or not has_manifest
     ):
         raise ValueError("Invalid or unapproved calibration record")
     accepted = set()
-    for item in pairs:
-        if not isinstance(item, dict):
-            raise ValueError("Invalid calibration acquisition")
-        cid, timestamp = item.get("configuration_id"), item.get("timestamp")
-        if (
-            cid not in ids
-            or type(timestamp) is not int
-            or not 0 < timestamp < 10**13
-            or (cid, timestamp) in accepted
-        ):
-            raise ValueError("Invalid or duplicate calibration acquisition")
-        accepted.add((cid, timestamp))
+    if isinstance(pairs, list) and pairs:
+        for item in pairs:
+            if not isinstance(item, dict):
+                raise ValueError("Invalid calibration acquisition")
+            cid, timestamp = item.get("configuration_id"), item.get("timestamp")
+            if (
+                cid not in ids
+                or type(timestamp) is not int
+                or not 0 < timestamp < 10**13
+                or (cid, timestamp) in accepted
+            ):
+                raise ValueError("Invalid or duplicate calibration acquisition")
+            accepted.add((cid, timestamp))
     missing_frames = data.get("missing_frames", [])
     if verification == "available_points_sha256_with_gaps":
         expected = data.get("expected_frame_count")
@@ -210,15 +223,18 @@ def _registry_record(snapshot, device_id, allowed_devices=None):
             missing.add(frame)
         if len(blocks) != 1:
             raise ValueError("Calibration gaps span multiple blocks")
-        block = next(iter(blocks))
-        present = [entry.get("frame_index") for entry in pairs if entry.get("block_index") == block]
-        if (
-            any(type(index) is not int or not 1 <= index <= expected for index in present)
-            or len(present) != len(set(present))
-            or set(present) & missing
-            or len(present) + len(missing) != expected
-        ):
-            raise ValueError("Calibration frame positions are inconsistent")
+        if isinstance(pairs, list) and pairs:
+            block = next(iter(blocks))
+            present = [
+                entry.get("frame_index") for entry in pairs if entry.get("block_index") == block
+            ]
+            if (
+                any(type(index) is not int or not 1 <= index <= expected for index in present)
+                or len(present) != len(set(present))
+                or set(present) & missing
+                or len(present) + len(missing) != expected
+            ):
+                raise ValueError("Calibration frame positions are inconsistent")
         ordered = sorted(missing)
         streak = 0
         previous = None
@@ -231,18 +247,20 @@ def _registry_record(snapshot, device_id, allowed_devices=None):
         status == "verified" and data.get("completeness", "complete") != "complete"
     ):
         raise ValueError("Unexpected calibration gaps")
-    if {cid for cid, _ in accepted} != set(ids):
+    if accepted and {cid for cid, _ in accepted} != set(ids):
         raise ValueError("Calibration configuration has no approved acquisitions")
     return {
         "sequence_run_id": run,
         "started_at_ms": started,
         "started_at": datetime.fromtimestamp(started / 1000, UTC).isoformat(),
         "configuration_count": len(ids),
+        "acquisition_count": acq_count if type(acq_count) is int else len(pairs or ()),
         "configuration_ids": ids,
-        "verified_acquisitions": pairs,
+        "verified_acquisitions": pairs or [],
         "status": status,
         "completeness": data.get("completeness", "complete"),
         "missing_frames": missing_frames,
+        "manifest_location": data.get("manifest_location"),
         "registry_version": _version(snapshot),
     }
 
@@ -413,20 +431,40 @@ def calibration_details():
         table = cloud._measurements_table_id(client)
         if not re.fullmatch(r"`[A-Za-z0-9_.:-]+`", table):
             raise ValueError("Invalid measurements table identifier")
-        sql = f"""SELECT configuration_id, timestamp
-                  FROM {table} AS source
-                  WHERE configuration_id IN UNNEST(@configuration_ids)
-                  AND EXISTS (SELECT 1 FROM UNNEST(@accepted) AS entry
-                    WHERE entry.configuration_id = source.configuration_id
-                    AND entry.timestamp = source.timestamp)
-                  GROUP BY configuration_id, timestamp"""
-        accepted = record["verified_acquisitions"]
-        config = bigquery.QueryJobConfig(query_parameters=_accepted_params(configs, accepted))
+        use_manifest_join = record.get("manifest_location") == "bigquery"
+        if use_manifest_join:
+            manifest_table = cloud.sequence_manifest_source(client)
+            sql = f"""SELECT source.configuration_id, source.timestamp
+                      FROM {manifest_table} AS m
+                      INNER JOIN {table} AS source
+                        ON source.configuration_id = m.configuration_id
+                       AND source.timestamp = m.timestamp
+                      WHERE source.configuration_id IN UNNEST(@configuration_ids)
+                      GROUP BY source.configuration_id, source.timestamp"""
+            config = bigquery.QueryJobConfig(
+                query_parameters=[
+                    bigquery.ScalarQueryParameter("sequence_run_id", "STRING", run),
+                    bigquery.ArrayQueryParameter("configuration_ids", "STRING", sorted(configs)),
+                ]
+            )
+        else:
+            sql = f"""SELECT configuration_id, timestamp
+                      FROM {table} AS source
+                      WHERE configuration_id IN UNNEST(@configuration_ids)
+                      AND EXISTS (SELECT 1 FROM UNNEST(@accepted) AS entry
+                        WHERE entry.configuration_id = source.configuration_id
+                        AND entry.timestamp = source.timestamp)
+                      GROUP BY configuration_id, timestamp"""
+            accepted = record["verified_acquisitions"]
+            config = bigquery.QueryJobConfig(query_parameters=_accepted_params(configs, accepted))
         observed = {
             (str(row["configuration_id"]), int(row["timestamp"]))
             for row in client.query(sql, job_config=config).result()
         }
-        if observed != {(item["configuration_id"], item["timestamp"]) for item in accepted}:
+        if not use_manifest_join:
+            if observed != {(item["configuration_id"], item["timestamp"]) for item in accepted}:
+                raise LookupError("A registered calibration acquisition is unavailable in BigQuery")
+        elif len(observed) != record["acquisition_count"]:
             raise LookupError("A registered calibration acquisition is unavailable in BigQuery")
         if _get_registered(device, run)["registry_version"] != record["registry_version"]:
             raise LookupError("The calibration registry changed; select the execution again")
@@ -480,20 +518,95 @@ def calibration_details():
         return _error(exc)
 
 
-def _load_verified_measurements(client, configs, accepted, w_min, w_max, *, registry_version=None):
+def _load_verified_measurements(
+    client,
+    configs,
+    accepted,
+    w_min,
+    w_max,
+    *,
+    registry_version=None,
+    sequence_run_id=None,
+    use_manifest_join=False,
+    acquisition_count=None,
+):
     table = cloud._measurements_table_id(client)
     if not re.fullmatch(r"`[A-Za-z0-9_.:-]+`", table):
         raise ValueError("Invalid measurements table identifier")
 
-    timestamps = [int(item["timestamp"]) for item in accepted]
-    min_ts, max_ts = min(timestamps), max(timestamps)
     cache_key = verified_spectra_cache_key(
-        client, table, configs, accepted, w_min, w_max, registry_version=registry_version
+        client,
+        table,
+        configs,
+        accepted or [],
+        w_min,
+        w_max,
+        registry_version=registry_version,
+        sequence_run_id=sequence_run_id if use_manifest_join else None,
     )
     hit, cached = VERIFIED_SPECTRA_CACHE.get(cache_key)
     if hit:
         return [dict(item) for item in cached]
 
+    if use_manifest_join and sequence_run_id:
+        manifest_table = cloud.sequence_manifest_source(client)
+        sql = f"""
+            SELECT
+                source.timestamp,
+                source.configuration_id,
+                m.frame_index,
+                m.segment_attempt,
+                ARRAY(
+                    SELECT w
+                    FROM UNNEST(source.wavelengths) AS w WITH OFFSET idx
+                    WHERE w BETWEEN @wl_min AND @wl_max
+                    ORDER BY idx
+                ) AS wavelengths,
+                ARRAY(
+                    SELECT source.intensities[OFFSET(idx)]
+                    FROM UNNEST(source.wavelengths) AS w WITH OFFSET idx
+                    WHERE w BETWEEN @wl_min AND @wl_max
+                    ORDER BY idx
+                ) AS intensities
+            FROM {manifest_table} AS m
+            INNER JOIN {table} AS source
+              ON source.configuration_id = m.configuration_id
+             AND source.timestamp = m.timestamp
+            WHERE source.configuration_id IN UNNEST(@configuration_ids)
+            ORDER BY source.timestamp ASC, source.configuration_id ASC
+        """
+        params = [
+            bigquery.ScalarQueryParameter("sequence_run_id", "STRING", sequence_run_id),
+            bigquery.ArrayQueryParameter("configuration_ids", "STRING", sorted(configs)),
+            bigquery.ScalarQueryParameter("wl_min", "FLOAT64", float(w_min) - 0.5),
+            bigquery.ScalarQueryParameter("wl_max", "FLOAT64", float(w_max) + 0.5),
+        ]
+        job_config = bigquery.QueryJobConfig(query_parameters=params)
+        measurements = []
+        for row in client.query(sql, job_config=job_config).result(page_size=250):
+            cid = str(row["configuration_id"])
+            ts = int(row["timestamp"])
+            spectrum = extract_spectrum_band(row, w_min, w_max)
+            measurements.append(
+                {
+                    "measurement_id": f"{cid}:{ts}",
+                    "configuration_id": cid,
+                    "timestamp": ts,
+                    "frame_index": row["frame_index"],
+                    "segment_attempt": row["segment_attempt"],
+                    "spectrum": spectrum,
+                }
+            )
+        cloud.validate_sequence_acquisitions(measurements, acquisition_count)
+        total_bytes = 0
+        for item in measurements:
+            item["spectrum"].setflags(write=False)
+            total_bytes += int(item["spectrum"].nbytes)
+        VERIFIED_SPECTRA_CACHE.set(cache_key, [dict(item) for item in measurements], total_bytes)
+        return measurements
+
+    timestamps = [int(item["timestamp"]) for item in accepted]
+    min_ts, max_ts = min(timestamps), max(timestamps)
     sql = f"""
         SELECT
             timestamp,
@@ -644,9 +757,15 @@ def calibration_chronogram():
                 ), 409
             if payload.get("include_area_review") is True:
                 raise ValueError("Area review requires original spectra")
-            accepted = {
-                (a["configuration_id"], a["timestamp"]): a for a in record["verified_acquisitions"]
-            }
+            manifest_entries = record.get("verified_acquisitions") or []
+            if record.get("manifest_location") == "bigquery":
+                manifest_entries = cloud.load_sequence_manifest(
+                    cloud.get_bigquery_client(),
+                    run,
+                    record["configuration_ids"],
+                    expected_count=record["acquisition_count"],
+                )
+            accepted = {(a["configuration_id"], a["timestamp"]): a for a in manifest_entries}
             if not isinstance(client_areas, list) or len(client_areas) != len(accepted):
                 raise ValueError("Areas must cover exactly the approved acquisition set")
             precomputed = {}
@@ -686,6 +805,9 @@ def calibration_chronogram():
                 w_min,
                 w_max,
                 registry_version=record.get("registry_version"),
+                sequence_run_id=run,
+                use_manifest_join=(record.get("manifest_location") == "bigquery"),
+                acquisition_count=record.get("acquisition_count"),
             )
         if _get_registered(device, run)["registry_version"] != record["registry_version"]:
             raise LookupError("The calibration registry changed; select the execution again")
@@ -738,6 +860,27 @@ def calibration_chronogram():
                 w_max,
                 {p["timestamp"]: p["time_s"] for p in analysis["points"]},
             )
+        if precomputed is None and not any(
+            k in payload
+            for k in (
+                "excluded_zone_indices",
+                "pulse_centers_s",
+                "pulse_feet_s",
+                "window_duration_s",
+            )
+        ):
+            try:
+                from portal.experimental.quantification import enrich_wls_regression
+
+                pts = build_pulse_summary_points(analysis["zones"])
+                enriched = enrich_wls_regression(
+                    analysis.get("levels") or [], analysis.get("regression")
+                )
+                wls = build_wls_summary(enriched, analysis.get("window_duration_s"))
+                if pts:
+                    save_pulse_summary(_client(), device, run, line_id, pts, wls=wls)
+            except Exception:
+                pass
         return jsonify(response)
     except Exception as exc:
         return _error(exc)
@@ -777,6 +920,7 @@ def save_calibration_adjustment_route():
             expected_updated_at_ms=payload["expected_updated_at_ms"],
             expected_reference_run_id=payload["expected_reference_run_id"],
             updated_by=session.get("username"),
+            confirm_overwrite_oldest=bool(payload.get("confirm_overwrite_oldest", False)),
         )
         return jsonify(
             {
@@ -784,6 +928,84 @@ def save_calibration_adjustment_route():
                 "sequence_run_id": run,
                 "saved_adjustment": saved,
                 "is_reference": set_as_reference,
+            }
+        )
+    except Exception as exc:
+        return _error(exc)
+
+
+@bp.get("/api/calibrations/pulse-summary")
+def calibration_pulse_summary():
+    """Return minimal discrete pulse points {L1-R1: {v, t, s?}} for a calibration run."""
+    try:
+        device = request.args.get("device_id", "").strip()
+        run = request.args.get("sequence_run_id", "").strip()
+        raw_line = (request.args.get("line_id") or request.args.get("element") or "").strip()
+        if not device or not run or not raw_line:
+            raise ValueError("device_id, sequence_run_id and line_id are required")
+        try:
+            line_id, line = resolve_spectral_line(raw_line)
+        except KeyError as exc:
+            raise ValueError(f"Unsupported spectral line: {raw_line}") from exc
+
+        fs = _client()
+        cached = load_pulse_summary(fs, device, run, line_id)
+        if cached is not None:
+            return jsonify(
+                {
+                    "sequence_id": cached["sequence_id"],
+                    "line_id": line_id,
+                    "line_label": line["label"],
+                    "points": cached["points"],
+                    "cached": True,
+                }
+            )
+
+        record = _get_registered(device, run)
+        configs = _load_configurations(device, run, record["configuration_ids"])
+        saved_adj = load_calibration_adjustment(fs, device, run) or {}
+        client = cloud.get_bigquery_client()
+        if client is None:
+            raise RuntimeError("BigQuery is unavailable; check the portal credentials")
+        w_min = float(line["wavelength_min"])
+        w_max = float(line["wavelength_max"])
+        measurements = _load_verified_measurements(
+            client,
+            configs,
+            record["verified_acquisitions"],
+            w_min,
+            w_max,
+            registry_version=record.get("registry_version"),
+            sequence_run_id=run,
+            use_manifest_join=(record.get("manifest_location") == "bigquery"),
+            acquisition_count=record.get("acquisition_count"),
+        )
+        analysis = analyze_calibration_chronogram(
+            measurements,
+            w_min,
+            w_max,
+            configurations=configs,
+            missing_frames=record["missing_frames"],
+            smoothing_window=int(saved_adj.get("smoothing_window") or 15),
+            detection_mode=saved_adj.get("detection_mode") or "auto",
+            element=str(line["element"]),
+            window_duration_s=saved_adj.get("window_duration_s"),
+            excluded_zone_indices=saved_adj.get("excluded_zone_indices"),
+            pulse_centers_s=saved_adj.get("pulse_centers_s"),
+            pulse_feet_s=saved_adj.get("pulse_feet_s"),
+        )
+        points = build_pulse_summary_points(analysis["zones"])
+        try:
+            save_pulse_summary(fs, device, run, line_id, points)
+        except Exception:
+            pass
+        return jsonify(
+            {
+                "sequence_id": run,
+                "line_id": line_id,
+                "line_label": line["label"],
+                "points": points,
+                "cached": False,
             }
         )
     except Exception as exc:

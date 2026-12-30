@@ -1,5 +1,10 @@
 # Sistema hidráulico: líneas de la bomba peristáltica
 
+Las [etapas hidráulicas de diciembre de 2026](../references/hydraulics/Solution_provider_16_12_2026.pdf)
+representan las rutas programadas durante los barridos, el lavado y los cronogramas.
+El [diagrama de 2024](../references/hydraulics/Solutionprovider_14-05-24.pdf)
+documenta una configuración anterior.
+
 **Factor de conversión utilizado: 1 pulgada = 25,4 mm (exacto).**
 
 Para convertir: diámetro en mm = diámetro en pulgadas × 25,4. Las medidas recibidas en pulgadas se muestran convertidas a milímetros con dos decimales y con la medida original entre paréntesis. Así, **1,59 mm (1/16 pulgadas)** corresponde a 1,5875 mm redondeado a dos decimales.
@@ -155,6 +160,6 @@ han validado fisicamente.
 
 Fuentes de apoyo:
 
-- [Manual LabMate DRIFTON 2023](references/hardware/pumps/LabMate%20USER%20Manual%20-%20DRIFTON%202023.pdf): instalación, parámetros y calibración independiente de los canales.
+- [Manual LabMate DRIFTON 2023](../references/hardware/pumps/LabMate USER Manual - DRIFTON 2023.pdf): instalación, parámetros y calibración independiente de los canales.
 - [Masterflex: How To Reduce Pulsation in Peristaltic Pumps](https://www.vwr.com/no/no/support/tech-articles/masterflex/reducing-pulsation-peristaltic-pumping): pulsaciones y desfase entre canales unidos en Y.
 - [Strategies to predict and decrease flow rate pulsation in a rotary peristaltic pump with novel tube design](https://pubmed.ncbi.nlm.nih.gov/41166016/): simulación de caídas transitorias del caudal al liberarse un rodillo.

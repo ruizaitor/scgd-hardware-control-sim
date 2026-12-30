@@ -20,13 +20,18 @@ from portal.calibrations.analysis import (
     _parse_stage_duration,
 )
 from portal.calibrations.overrides import (
+    build_pulse_summary_points,
+    build_sample_pulse_points,
+    build_wls_summary,
     load_calibration_adjustment,
     load_calibration_adjustments_batch,
+    load_pulse_summaries_batch,
     load_reference_calibration,
+    save_pulse_summary,
 )
 from portal.cloud import clients as cloud
 from portal.cloud import firestore_schema as fs_schema
-from portal.cloud.cache import VERIFIED_SPECTRA_CACHE, verified_spectra_cache_key
+from portal.cloud.cache import VERIFIED_SPECTRA_CACHE, TTLCache, verified_spectra_cache_key
 from portal.experimental.quantification import (
     DEFAULT_VALIDATION_COMPOSITION,
     _extract_position,
@@ -53,6 +58,7 @@ bp = Blueprint(
 ALLOWED_CALIBRATION_SEQUENCES = frozenset({"CALIBRATION_CHRONOGRAM"})
 ALLOWED_SAMPLE_SEQUENCES = frozenset({"SAMPLE_CHRONOGRAM"})
 SOURCE_SEQUENCES = ALLOWED_SAMPLE_SEQUENCES | ALLOWED_CALIBRATION_SEQUENCES
+_SAMPLE_SUMMARY_CACHE = TTLCache(ttl_seconds=15.0, max_entries=128)
 
 
 def _validate_device_id(device_id):
@@ -101,6 +107,8 @@ def _registry_record(snapshot, device_id, allowed_sequences, allowed_devices=Non
         device_id, run, allowed_sequences, allowed_devices=allowed
     )
     ids, pairs = data.get("configuration_ids"), data.get("verified_acquisitions")
+    manifest_in_bq = data.get("manifest_location") == "bigquery"
+    acq_count = data.get("acquisition_count")
     status, verification = data.get("status"), data.get("verification")
     valid_verified = status == "verified" and verification in {
         "complete_points_sha256",
@@ -110,6 +118,13 @@ def _registry_record(snapshot, device_id, allowed_sequences, allowed_devices=Non
         status == "reviewed"
         and isinstance(verification, dict)
         and verification.get("method") == "manual_historical_review"
+    )
+    if manifest_in_bq:
+        pairs = []
+    has_manifest = (
+        type(acq_count) is int and acq_count > 0
+        if manifest_in_bq
+        else isinstance(pairs, list) and bool(pairs)
     )
     if (
         snapshot.id != hashlib.sha256(run.encode("utf-8")).hexdigest()
@@ -127,24 +142,24 @@ def _registry_record(snapshot, device_id, allowed_sequences, allowed_devices=Non
             for cid in ids
         )
         or len(set(ids)) != len(ids)
-        or not isinstance(pairs, list)
-        or not pairs
+        or not has_manifest
     ):
         raise ValueError("Invalid or unapproved sequence record")
 
     accepted = set()
-    for item in pairs:
-        if not isinstance(item, dict):
-            raise ValueError("Invalid sequence acquisition")
-        cid, timestamp = item.get("configuration_id"), item.get("timestamp")
-        if (
-            cid not in ids
-            or type(timestamp) is not int
-            or not 0 < timestamp < 10**13
-            or (cid, timestamp) in accepted
-        ):
-            raise ValueError("Invalid or duplicate sequence acquisition")
-        accepted.add((cid, timestamp))
+    if isinstance(pairs, list) and pairs:
+        for item in pairs:
+            if not isinstance(item, dict):
+                raise ValueError("Invalid sequence acquisition")
+            cid, timestamp = item.get("configuration_id"), item.get("timestamp")
+            if (
+                cid not in ids
+                or type(timestamp) is not int
+                or not 0 < timestamp < 10**13
+                or (cid, timestamp) in accepted
+            ):
+                raise ValueError("Invalid or duplicate sequence acquisition")
+            accepted.add((cid, timestamp))
 
     missing_frames = data.get("missing_frames", [])
     if verification == "available_points_sha256_with_gaps":
@@ -175,15 +190,18 @@ def _registry_record(snapshot, device_id, allowed_sequences, allowed_devices=Non
             missing.add(frame)
         if len(blocks) != 1:
             raise ValueError("Sequence gaps span multiple blocks")
-        block = next(iter(blocks))
-        present = [entry.get("frame_index") for entry in pairs if entry.get("block_index") == block]
-        if (
-            any(type(index) is not int or not 1 <= index <= expected for index in present)
-            or len(present) != len(set(present))
-            or set(present) & missing
-            or len(present) + len(missing) != expected
-        ):
-            raise ValueError("Sequence frame positions are inconsistent")
+        if isinstance(pairs, list) and pairs:
+            block = next(iter(blocks))
+            present = [
+                entry.get("frame_index") for entry in pairs if entry.get("block_index") == block
+            ]
+            if (
+                any(type(index) is not int or not 1 <= index <= expected for index in present)
+                or len(present) != len(set(present))
+                or set(present) & missing
+                or len(present) + len(missing) != expected
+            ):
+                raise ValueError("Sequence frame positions are inconsistent")
         ordered = sorted(missing)
         streak = 0
         previous = None
@@ -196,7 +214,7 @@ def _registry_record(snapshot, device_id, allowed_sequences, allowed_devices=Non
         status == "verified" and data.get("completeness", "complete") != "complete"
     ):
         raise ValueError("Unexpected sequence gaps")
-    if {cid for cid, _ in accepted} != set(ids):
+    if accepted and {cid for cid, _ in accepted} != set(ids):
         raise ValueError("Sequence configuration has no approved acquisitions")
 
     return {
@@ -205,12 +223,13 @@ def _registry_record(snapshot, device_id, allowed_sequences, allowed_devices=Non
         "started_at_ms": started,
         "started_at": datetime.fromtimestamp(started / 1000, UTC).isoformat(),
         "configuration_count": len(ids),
-        "acquisition_count": len(pairs),
+        "acquisition_count": acq_count if type(acq_count) is int else len(pairs or ()),
         "configuration_ids": ids,
-        "verified_acquisitions": pairs,
+        "verified_acquisitions": pairs or [],
         "status": status,
         "completeness": data.get("completeness", "complete"),
         "missing_frames": missing_frames,
+        "manifest_location": data.get("manifest_location"),
         "registry_version": _version(snapshot),
     }
 
@@ -270,7 +289,7 @@ def _direct_sample_configs(device_id, run_id):
             data.get("device_id") in allowed
             and data.get("sequence_run_id") == run_id
             and isinstance(meta, dict)
-            and meta.get("measurement_type") == "chronogram"
+            and meta.get("measurement_type") in {None, "", "chronogram"}
             and data.get("dark_correction") is not False
         ):
             configs[doc.id] = {**data, "configuration_id": doc.id}
@@ -394,9 +413,10 @@ def _accepted_params(configuration_ids, accepted):
 
 
 def _fetch_spectra(bq_client, table, record, w_min, w_max):
-    accepted = record["verified_acquisitions"]
+    accepted = record.get("verified_acquisitions") or []
     run_id = record.get("sequence_run_id")
     registry_version = record.get("registry_version")
+    use_manifest_join = record.get("manifest_location") == "bigquery" and bool(run_id)
     cache_key = (
         verified_spectra_cache_key(
             bq_client,
@@ -406,14 +426,76 @@ def _fetch_spectra(bq_client, table, record, w_min, w_max):
             w_min,
             w_max,
             registry_version=registry_version,
+            sequence_run_id=run_id if use_manifest_join else None,
         )
-        if run_id is not None and registry_version is not None and accepted
+        if run_id is not None and registry_version is not None and (accepted or use_manifest_join)
         else None
     )
     if cache_key is not None:
         hit, cached = VERIFIED_SPECTRA_CACHE.get(cache_key)
         if hit:
             return [dict(item) for item in cached]
+    if use_manifest_join:
+        manifest_table = cloud.sequence_manifest_source(bq_client)
+        sql = f"""
+            SELECT
+                source.timestamp,
+                source.configuration_id,
+                m.frame_index,
+                m.segment_attempt,
+                ARRAY(
+                    SELECT w
+                    FROM UNNEST(source.wavelengths) AS w WITH OFFSET idx
+                    WHERE w BETWEEN @wl_min AND @wl_max
+                    ORDER BY idx
+                ) AS wavelengths,
+                ARRAY(
+                    SELECT source.intensities[OFFSET(idx)]
+                    FROM UNNEST(source.wavelengths) AS w WITH OFFSET idx
+                    WHERE w BETWEEN @wl_min AND @wl_max
+                    ORDER BY idx
+                ) AS intensities
+            FROM {manifest_table} AS m
+            INNER JOIN {table} AS source
+              ON source.configuration_id = m.configuration_id
+             AND source.timestamp = m.timestamp
+            WHERE source.configuration_id IN UNNEST(@configuration_ids)
+            ORDER BY source.timestamp ASC, source.configuration_id ASC
+        """
+        params = [
+            bigquery.ScalarQueryParameter("sequence_run_id", "STRING", run_id),
+            bigquery.ArrayQueryParameter(
+                "configuration_ids", "STRING", sorted(record["configuration_ids"])
+            ),
+            bigquery.ScalarQueryParameter("wl_min", "FLOAT64", float(w_min) - 0.5),
+            bigquery.ScalarQueryParameter("wl_max", "FLOAT64", float(w_max) + 0.5),
+        ]
+        job_config = bigquery.QueryJobConfig(query_parameters=params)
+        measurements = []
+        for row in bq_client.query(sql, job_config=job_config).result(page_size=250):
+            cid = str(row["configuration_id"])
+            ts = int(row["timestamp"])
+            spectrum = extract_spectrum_band(row, w_min, w_max)
+            measurements.append(
+                {
+                    "measurement_id": f"{cid}:{ts}",
+                    "configuration_id": cid,
+                    "timestamp": ts,
+                    "frame_index": row["frame_index"],
+                    "segment_attempt": row["segment_attempt"],
+                    "spectrum": spectrum,
+                }
+            )
+        cloud.validate_sequence_acquisitions(measurements, record.get("acquisition_count"))
+        if cache_key is not None:
+            total_bytes = 0
+            for item in measurements:
+                item["spectrum"].setflags(write=False)
+                total_bytes += int(item["spectrum"].nbytes)
+            VERIFIED_SPECTRA_CACHE.set(
+                cache_key, [dict(item) for item in measurements], total_bytes
+            )
+        return measurements
     sql = f"""
         SELECT
             timestamp,
@@ -449,9 +531,7 @@ def _fetch_spectra(bq_client, table, record, w_min, w_max):
 
     measurements = []
     allowed_pairs = {(item["configuration_id"], item["timestamp"]) for item in accepted}
-    frame_lookup = {
-        (item["configuration_id"], item["timestamp"]): item.get("frame_index") for item in accepted
-    }
+    captures = {(item["configuration_id"], item["timestamp"]): item for item in accepted}
     for row in bq_client.query(sql, job_config=job_config).result(page_size=250):
         cid = str(row["configuration_id"])
         ts = int(row["timestamp"])
@@ -463,7 +543,8 @@ def _fetch_spectra(bq_client, table, record, w_min, w_max):
                 "measurement_id": f"{cid}:{ts}",
                 "configuration_id": cid,
                 "timestamp": ts,
-                "frame_index": frame_lookup.get((cid, ts)),
+                "frame_index": captures[(cid, ts)].get("frame_index"),
+                "segment_attempt": captures[(cid, ts)].get("segment_attempt"),
                 "spectrum": spectrum,
             }
         )
@@ -495,9 +576,22 @@ def _public_run_summary(record, summary):
 
 
 def _select_auto_calibration(device_id, sample_record, sample_configs):
+    """Select the compatible calibration causally linked to ``sample_record``.
+
+    Causal calibration-sample linking rule:
+      - Every ``SAMPLE_CHRONOGRAM`` is calibrated against the latest compatible
+        calibration acquired at or before that sample
+        (``cal.started_at_ms <= sample.started_at_ms``).
+      - Acquiring a newer calibration never retroactively alters samples
+        measured earlier; only samples measured after the new calibration use it.
+      - Modifying a calibration's adjustments (windows, feet, exclusions)
+        automatically updates every sample linked to that calibration without
+        affecting other calibrations or their linked samples.
+    """
     sample_summary = _summarize_run_config(sample_configs)
     smp_spec = sample_summary["spectrometer"]
     smp_int = sample_summary["integration_time_ms"]
+    sample_started = int(sample_record.get("started_at_ms") or 0)
 
     fs = _client()
     use_v2 = fs_schema.is_v2_client(fs)
@@ -511,6 +605,11 @@ def _select_auto_calibration(device_id, sample_record, sample_configs):
             filter=FieldFilter("device_id", "==", device_id)
         )
     )
+    if use_v2 and hasattr(query, "where"):
+        try:
+            query = query.where(filter=FieldFilter("sequence_name", "==", "CALIBRATION_CHRONOGRAM"))
+        except Exception:
+            pass
     candidates = []
     for snapshot in query.stream():
         try:
@@ -570,6 +669,26 @@ def _select_auto_calibration(device_id, sample_record, sample_configs):
             compatible.append((rec, cfgs))
 
     ref_run_id = load_reference_calibration(fs, device_id)
+
+    # Strictly causal selection: pick the latest compatible calibration acquired
+    # at or before this sample's start timestamp so newer calibrations never
+    # alter historical samples.
+    prior_compatible = [
+        (rec, cfgs)
+        for rec, cfgs in compatible
+        if rec["sequence_run_id"] != sample_record["sequence_run_id"]
+        and (sample_started <= 0 or int(rec.get("started_at_ms") or 0) <= sample_started)
+    ]
+    if prior_compatible:
+        rec, cfgs = prior_compatible[0]
+        mode = (
+            "saved_reference"
+            if ref_run_id and rec["sequence_run_id"] == ref_run_id
+            else "auto_latest_compatible"
+        )
+        return rec, cfgs, mode
+
+    # Fallback only if no compatible calibration existed prior to this sample.
     if ref_run_id:
         for rec, cfgs in compatible:
             if (
@@ -581,7 +700,6 @@ def _select_auto_calibration(device_id, sample_record, sample_configs):
             if rec["sequence_run_id"] == ref_run_id:
                 return rec, cfgs, "saved_reference"
 
-    # Prefer a compatible calibration that is distinct from the sample run when possible.
     for rec, cfgs in compatible:
         if rec["sequence_run_id"] != sample_record["sequence_run_id"]:
             return rec, cfgs, "auto_latest_compatible"
@@ -1000,6 +1118,223 @@ def experimental_quantify():
                     "groups": result["groups"],
                     "overall": result["overall"],
                 },
+            }
+        )
+    except Exception as exc:
+        return _error(exc)
+
+
+@bp.get("/api/experimental/sample-points-summary")
+def sample_points_summary():
+    """Return compact per-repetition concentration ± error & AUC points for Overview."""
+    try:
+        device = request.args.get("device_id", "").strip()
+        sample_run_id = request.args.get("sequence_run_id", "").strip()
+        raw_line = (request.args.get("line_id") or request.args.get("element") or "").strip()
+        if not device or not sample_run_id or not raw_line:
+            raise ValueError("device_id, sequence_run_id and line_id are required")
+        _validate_device_id(device)
+        try:
+            line_id, line = resolve_spectral_line(raw_line)
+        except KeyError as exc:
+            raise ValueError(f"Unsupported spectral line: {raw_line}") from exc
+
+        element = str(line["element"])
+        w_min = float(line["wavelength_min"])
+        w_max = float(line["wavelength_max"])
+
+        sample_record, sample_configs = _get_sample(device, sample_run_id)
+        cal_record, cal_configs, _ = _select_auto_calibration(device, sample_record, sample_configs)
+
+        fs = _client()
+        cal_run_id = cal_record["sequence_run_id"]
+        cal_started_ms = int(cal_record.get("started_at_ms") or 0)
+        cal_date = (
+            datetime.fromtimestamp(cal_started_ms / 1000, UTC).strftime("%d/%m/%Y")
+            if cal_started_ms > 0
+            else ""
+        )
+
+        # Fast path: project cached sample AUC points through cached calibration WLS (0 BigQuery).
+        summary_cache_key = (
+            id(fs),
+            device,
+            sample_run_id,
+            cal_run_id,
+            line_id,
+            sample_record.get("registry_version"),
+            cal_record.get("registry_version"),
+        )
+        hit, cached_summary = _SAMPLE_SUMMARY_CACHE.get(summary_cache_key)
+        if hit and cached_summary is not None:
+            return jsonify(cached_summary)
+
+        summaries = load_pulse_summaries_batch(fs, device, [cal_run_id, sample_run_id], line_id)
+        cal_doc = summaries.get(cal_run_id)
+        smp_doc = summaries.get(sample_run_id)
+        cal_wls = (cal_doc or {}).get("wls")
+        cal_win = (cal_wls or {}).get("window_s")
+        smp_win = (smp_doc or {}).get("window_s")
+        win_matches = (
+            cal_win is None
+            or smp_win is None
+            or math.isclose(float(cal_win), float(smp_win), abs_tol=1e-3)
+        )
+        if isinstance(cal_wls, dict) and cal_wls and smp_doc and win_matches:
+            from portal.experimental.quantification import _predict_single
+
+            fast_points = []
+            for label, item in (smp_doc.get("points") or {}).items():
+                if not isinstance(item, dict):
+                    continue
+                auc = item.get("v")
+                t_val = item.get("t")
+                if not isinstance(auc, (int, float)) or not isinstance(t_val, (int, float)):
+                    continue
+                c_plasma, c_plasma_err = _predict_single(float(auc), 0.0, cal_wls)
+                fdil = item.get("d")
+                use_mother = isinstance(fdil, (int, float)) and fdil > 0
+                conc = c_plasma / float(fdil) if use_mother else c_plasma
+                err = c_plasma_err / float(fdil) if use_mother else c_plasma_err
+                fast_points.append(
+                    {
+                        "label": label,
+                        "t": round(float(t_val), 3),
+                        "c": round(float(conc), 4) if math.isfinite(conc) else None,
+                        "err": round(float(err), 4) if math.isfinite(err) else 0.0,
+                        "auc": round(float(auc), 4),
+                        "conc_kind": "C_mother" if use_mother else "C_plasma",
+                    }
+                )
+            fast_points.sort(key=lambda p: p["t"])
+            fast_payload = {
+                "sequence_id": sample_run_id,
+                "sample_started_at_ms": int(sample_record.get("started_at_ms") or 0),
+                "line_id": line_id,
+                "line_label": line["label"],
+                "calibration_run_id": cal_run_id,
+                "calibration_started_at_ms": cal_started_ms,
+                "calibration_date": cal_date,
+                "points": fast_points,
+                "cached": True,
+            }
+            _SAMPLE_SUMMARY_CACHE.set(summary_cache_key, fast_payload)
+            return jsonify(fast_payload)
+
+        saved_adj = load_calibration_adjustment(fs, device, cal_run_id) or {}
+        smoothing_window = int(saved_adj.get("smoothing_window") or 15)
+        detection_mode = saved_adj.get("detection_mode") or "auto"
+        window_duration_s = saved_adj.get("window_duration_s")
+
+        bq_client = cloud.get_bigquery_client()
+        if bq_client is None:
+            raise RuntimeError("BigQuery is unavailable; check the portal credentials")
+        table = cloud._measurements_table_id(bq_client)
+        cal_measurements = _fetch_spectra(bq_client, table, cal_record, w_min, w_max)
+        if sample_record["status"] == "unverified":
+            from portal.tuning.routes import _fetch_spectra_for_configs
+
+            by_config = _fetch_spectra_for_configs(
+                bq_client, table, sample_record["configuration_ids"], w_min, w_max
+            )
+            sample_measurements = sorted(
+                (point for values in by_config.values() for point in values),
+                key=lambda point: point["timestamp"],
+            )
+            if len(sample_measurements) < 2:
+                raise LookupError("Sample chronogram has fewer than two spectra in BigQuery")
+        else:
+            sample_measurements = _fetch_spectra(bq_client, table, sample_record, w_min, w_max)
+
+        result = quantify_sample_against_calibration(
+            cal_measurements,
+            sample_measurements,
+            w_min,
+            w_max,
+            cal_configurations=cal_configs,
+            sample_configurations=sample_configs,
+            cal_missing_frames=cal_record["missing_frames"],
+            sample_missing_frames=sample_record["missing_frames"],
+            smoothing_window=smoothing_window,
+            detection_mode=detection_mode,
+            element=element,
+            window_duration_s=window_duration_s,
+            cal_excluded_zone_indices=saved_adj.get("excluded_zone_indices"),
+            cal_pulse_centers_s=saved_adj.get("pulse_centers_s"),
+            cal_pulse_feet_s=saved_adj.get("pulse_feet_s"),
+        )
+
+        # Write-through minimal summaries for both calibration (with WLS) and sample (with AUC/fdil)
+        try:
+            cal_an = result.get("calibration_analysis") or {}
+            cal_pts = build_pulse_summary_points(cal_an.get("zones"))
+            cal_wls_new = build_wls_summary(
+                cal_an.get("regression"), cal_an.get("window_duration_s")
+            )
+            if cal_pts and cal_wls_new:
+                save_pulse_summary(fs, device, cal_run_id, line_id, cal_pts, wls=cal_wls_new)
+            smp_pts = build_sample_pulse_points(result.get("pulses"))
+            if smp_pts:
+                save_pulse_summary(
+                    fs,
+                    device,
+                    sample_run_id,
+                    line_id,
+                    smp_pts,
+                    window_s=cal_an.get("window_duration_s"),
+                )
+        except Exception:
+            pass
+
+        points = []
+        for p in result.get("pulses") or []:
+            center_s = p.get("center_s")
+            if not isinstance(center_s, (int, float)) or not math.isfinite(center_s):
+                left = p.get("core_start_s")
+                right = p.get("core_end_s")
+                if (
+                    isinstance(left, (int, float))
+                    and isinstance(right, (int, float))
+                    and math.isfinite(left)
+                    and math.isfinite(right)
+                ):
+                    center_s = (float(left) + float(right)) / 2.0
+                else:
+                    continue
+            use_mother = isinstance(p.get("c_mother_pred"), (int, float)) and math.isfinite(
+                p["c_mother_pred"]
+            )
+            conc = p.get("c_mother_pred") if use_mother else p.get("c_plasma_pred")
+            err = p.get("c_mother_err") if use_mother else p.get("c_plasma_err")
+            auc = p.get("area")
+            points.append(
+                {
+                    "label": f"P{p.get('pulse_index', len(points) + 1)}",
+                    "t": round(float(center_s), 3),
+                    "c": round(float(conc), 4)
+                    if isinstance(conc, (int, float)) and math.isfinite(conc)
+                    else None,
+                    "err": round(float(err), 4)
+                    if isinstance(err, (int, float)) and math.isfinite(err)
+                    else 0.0,
+                    "auc": round(float(auc), 4)
+                    if isinstance(auc, (int, float)) and math.isfinite(auc)
+                    else None,
+                    "conc_kind": "C_mother" if use_mother else "C_plasma",
+                }
+            )
+
+        return jsonify(
+            {
+                "sequence_id": sample_run_id,
+                "sample_started_at_ms": int(sample_record.get("started_at_ms") or 0),
+                "line_id": line_id,
+                "line_label": line["label"],
+                "calibration_run_id": cal_run_id,
+                "calibration_started_at_ms": cal_started_ms,
+                "calibration_date": cal_date,
+                "points": points,
+                "cached": False,
             }
         )
     except Exception as exc:

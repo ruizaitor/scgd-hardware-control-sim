@@ -228,13 +228,19 @@ def validate_block(raw_block: Any, index: int) -> dict[str, Any]:
     block["pump_channel"] = _parse_optional_str(
         raw_block.get("pump_channel"), "pump_channel", max_len=64, block_index=index
     )
-    block["flow_rate_ml_min"] = _parse_float_range(
-        raw_block.get("flow_rate_ml_min"),
-        "flow_rate_ml_min",
-        min_value=0.0,
-        max_value=50.0,
-        block_index=index,
-    )
+    flow = raw_block.get("flow_rate_ml_min")
+    if isinstance(flow, str) and "," in flow:
+        rates = flow.split(",")
+        channels = (block["pump_channel"] or "").split(",")
+        if len(rates) != len(channels) or any(not rate.strip() for rate in rates):
+            raise ValueError(f"Block {index + 1}: expected one flow rate per pump channel")
+        for rate in rates:
+            _parse_float_range(rate, "flow_rate_ml_min", min_value=0, max_value=50, block_index=index)
+        block["flow_rate_ml_min"] = ",".join(rate.strip() for rate in rates)
+    else:
+        block["flow_rate_ml_min"] = _parse_float_range(
+            flow, "flow_rate_ml_min", min_value=0, max_value=50, block_index=index
+        )
 
     mpv = raw_block.get("multiple_valve_position")
     if not _is_empty(mpv):

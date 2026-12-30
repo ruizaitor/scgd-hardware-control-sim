@@ -11,9 +11,11 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from portal.cloud import clients as cloud
+from portal.queue_order import next_command_id, order_reference, ordered_commands, read_queue
 from portal.remote_schedule.schema import (
     TERMINAL_COMMAND_STATUSES,
     VALID_COMMAND_STATUSES,
@@ -24,15 +26,30 @@ from portal.remote_schedule.schema import (
 logger = logging.getLogger(__name__)
 
 REMOTE_AGENTS_COLLECTION = os.environ.get("REMOTE_AGENTS_COLLECTION", "remote_device_agents")
-REMOTE_COMMANDS_COLLECTION = os.environ.get(
-    "REMOTE_COMMANDS_COLLECTION", "remote_schedule_commands"
+REMOTE_COMMANDS_COLLECTION = os.environ.get("REMOTE_COMMANDS_COLLECTION", "schedule_sequences")
+REMOTE_SEQUENCE_STATE_SUBCOLLECTION = os.environ.get(
+    "REMOTE_SEQUENCE_STATE_SUBCOLLECTION", "sequence_state"
 )
+SEQUENCE_STATE_DOC_ID = "live"
 MAX_COMMAND_LOGS = 200
-AGENT_ONLINE_THRESHOLD_MS = 60_000
+AGENT_ONLINE_THRESHOLD_MS = 20_000
+SCHEDULE_COMMAND_TTL_DAYS = 90
 
 
 def _default_now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def _command_expire_at() -> datetime:
+    return datetime.now(UTC) + timedelta(days=SCHEDULE_COMMAND_TTL_DAYS)
+
+
+class QueueChanged(RuntimeError):
+    """The displayed queue has changed since the operator began moving an item."""
+
+
+class RemoteStoreUnavailable(RuntimeError):
+    """The shared remote execution queue cannot be reached."""
 
 
 class RemoteScheduleStore:
@@ -46,6 +63,7 @@ class RemoteScheduleStore:
         agents_collection: str = REMOTE_AGENTS_COLLECTION,
         commands_collection: str = REMOTE_COMMANDS_COLLECTION,
     ) -> None:
+        self._allow_memory = firestore_client_getter is not None
         self._firestore_client_getter = (
             firestore_client_getter
             if firestore_client_getter is not None
@@ -56,19 +74,21 @@ class RemoteScheduleStore:
         self._commands_collection = commands_collection
 
         self._lock = threading.RLock()
+        self._queue_orders = {}
         self._agents: dict[str, dict[str, Any]] = {}
         self._commands: dict[str, dict[str, Any]] = {}
+        self._sequence_states: dict[str, dict[str, Any]] = {}
         self._subscribers: dict[str, list[Callable[[dict[str, Any]], None]]] = {}
         self._queued_subscribers: dict[str, list[Callable[[list[dict[str, Any]]], None]]] = {}
 
     def _fs(self):
-        if self._firestore_client_getter is None:
-            return None
         try:
-            return self._firestore_client_getter()
+            client = self._firestore_client_getter()
         except Exception as exc:
-            logger.warning("Firestore unavailable for remote schedule store: %s", exc)
-            return None
+            raise RemoteStoreUnavailable("Remote Schedule Firestore is unavailable") from exc
+        if client is None and not self._allow_memory:
+            raise RemoteStoreUnavailable("Remote Schedule requires a Firestore connection")
+        return client
 
     def _append_log(self, command: dict[str, Any], message: str, level: str = "info") -> None:
         logs = list(command.get("logs") or [])
@@ -102,7 +122,7 @@ class RemoteScheduleStore:
                 for cmd in self._commands.values()
                 if cmd.get("device_id") == device_id and cmd.get("status") == "queued"
             ]
-        queued.sort(key=lambda item: int(item.get("created_at_ms") or 0))
+            queued = ordered_commands(queued, self._queue_orders.get(device_id, []))
         for cb in callbacks:
             try:
                 cb(copy.deepcopy(queued))
@@ -226,6 +246,7 @@ class RemoteScheduleStore:
             "prompt_history": [],
             "abort_requested": False,
             "error": None,
+            "expire_at": _command_expire_at(),
         }
 
         fs = self._fs()
@@ -233,6 +254,71 @@ class RemoteScheduleStore:
             fs.collection(self._commands_collection).document(command_id).set(command)
             return copy.deepcopy(command)
 
+        with self._lock:
+            self._commands[command_id] = copy.deepcopy(command)
+        self._notify_memory_subscribers(command_id, command)
+        self._notify_queued_subscribers(clean_device_id)
+        return copy.deepcopy(command)
+
+    def create_resume_command(
+        self,
+        *,
+        device_id: str,
+        recovery_file: str,
+        sequence_name: str,
+        total_blocks: int,
+        resume_index: int | None,
+        origin_session_id: str,
+        created_by: str,
+    ) -> dict[str, Any]:
+        if not isinstance(origin_session_id, str) or not origin_session_id.strip():
+            raise ValueError("origin_session_id is required")
+        clean_device_id = validate_device_id(device_id)
+        now_ms = self._now_ms()
+        command_id = uuid.uuid4().hex
+        safe_total = max(1, int(total_blocks))
+        step_label = (resume_index + 1) if isinstance(resume_index, int) else "auto"
+        command: dict[str, Any] = {
+            "command_id": command_id,
+            "command_type": "resume",
+            "device_id": clean_device_id,
+            "sequence_name": sequence_name,
+            "recovery_file": recovery_file,
+            "resume_index": resume_index,
+            "blocks": [],
+            "status": "queued",
+            "origin_session_id": origin_session_id,
+            "created_by": str(created_by or "admin"),
+            "created_at_ms": now_ms,
+            "updated_at_ms": now_ms,
+            "claimed_by": None,
+            "claimed_at_ms": None,
+            "progress": {
+                "current_block": resume_index or 0,
+                "total_blocks": safe_total,
+                "percent": 0.0,
+                "message": f"Queued resume from block {step_label}",
+            },
+            "logs": [
+                {
+                    "timestamp_ms": now_ms,
+                    "level": "info",
+                    "message": (
+                        f"Resume '{sequence_name}' ({recovery_file}, block {step_label}) "
+                        f"queued for {clean_device_id} by {created_by}"
+                    ),
+                }
+            ],
+            "active_prompt": None,
+            "prompt_history": [],
+            "abort_requested": False,
+            "error": None,
+            "expire_at": _command_expire_at(),
+        }
+        fs = self._fs()
+        if fs is not None:
+            fs.collection(self._commands_collection).document(command_id).set(command)
+            return copy.deepcopy(command)
         with self._lock:
             self._commands[command_id] = copy.deepcopy(command)
         self._notify_memory_subscribers(command_id, command)
@@ -266,7 +352,17 @@ class RemoteScheduleStore:
         if fs is not None:
             collection = fs.collection(self._commands_collection)
             items = []
-            for snap in collection.stream():
+            stream_source = None
+            try:
+                from google.cloud import firestore as gc_firestore
+
+                if not device_id and hasattr(collection, "order_by"):
+                    stream_source = collection.order_by(
+                        "created_at_ms", direction=gc_firestore.Query.DESCENDING
+                    ).limit(safe_limit)
+            except Exception:
+                stream_source = None
+            for snap in (stream_source if stream_source is not None else collection).stream():
                 data = snap.to_dict() or {}
                 data.setdefault("command_id", snap.id)
                 if device_id and data.get("device_id") != device_id:
@@ -284,19 +380,58 @@ class RemoteScheduleStore:
         items.sort(key=lambda item: int(item.get("created_at_ms") or 0), reverse=True)
         return items[:safe_limit]
 
+    def _order_ref(self, fs, device_id):
+        return order_reference(fs, self._agents_collection, device_id, self._commands_collection)
+
+    def queue_summary(self, device_id):
+        clean_id = validate_device_id(device_id)
+        fs = self._fs()
+        if fs is None:
+            items = self.list_queued_commands(clean_id)
+        else:
+            items = read_queue(
+                self._build_queued_query(fs, clean_id), self._order_ref(fs, clean_id)
+            )
+        return [{"command_id": c["command_id"], "sequence_name": c["sequence_name"]} for c in items]
+
+    def reorder_queue(self, device_id, expected, requested):
+        clean_id = validate_device_id(device_id)
+
+        def check(items):
+            if [c["command_id"] for c in items] != expected:
+                raise QueueChanged("Queue changed. Review the current order and try again.")
+            if len(requested) != len(expected) or set(requested) != set(expected):
+                raise ValueError("The new order must contain every queued command exactly once")
+
+        fs = self._fs()
+        if fs is None:
+            with self._lock:
+                check(self.list_queued_commands(clean_id))
+                self._queue_orders[clean_id] = list(requested)
+            self._notify_queued_subscribers(clean_id)
+            return
+
+        from google.cloud import firestore
+
+        ref = self._order_ref(fs, clean_id)
+        query = self._build_queued_query(fs, clean_id)
+
+        @firestore.transactional
+        def reorder(transaction):
+            check(read_queue(query, ref, transaction))
+            transaction.set(ref, {"command_ids": requested})
+
+        reorder(fs.transaction())
+
     def list_queued_commands(self, device_id: str) -> list[dict[str, Any]]:
         clean_id = validate_device_id(device_id)
         fs = self._fs()
         if fs is not None:
-            query = self._build_queued_query(fs, clean_id)
-            items = []
-            for snap in query.stream():
-                data = snap.to_dict() or {}
-                data.setdefault("command_id", snap.id)
-                if data.get("status") == "queued" and data.get("device_id") == clean_id:
-                    items.append(copy.deepcopy(data))
-            items.sort(key=lambda item: int(item.get("created_at_ms") or 0))
-            return items
+            return read_queue(
+                self._build_queued_query(fs, clean_id),
+                self._order_ref(fs, clean_id),
+                summaries=False,
+            )
 
         with self._lock:
             items = [
@@ -304,8 +439,10 @@ class RemoteScheduleStore:
                 for cmd in self._commands.values()
                 if cmd.get("device_id") == clean_id and cmd.get("status") == "queued"
             ]
-        items.sort(key=lambda item: int(item.get("created_at_ms") or 0))
-        return items
+            return ordered_commands(items, self._queue_orders.get(clean_id, []))
+
+    def claim_next_command(self, device_id):
+        return self.claim_command(None, device_id)
 
     def _build_queued_query(self, fs: Any, device_id: str) -> Any:
         col = fs.collection(self._commands_collection)
@@ -320,7 +457,7 @@ class RemoteScheduleStore:
 
     def claim_command(
         self,
-        command_id: str,
+        command_id: str | None,
         device_id: str,
         *,
         claimed_by: str | None = None,
@@ -332,12 +469,22 @@ class RemoteScheduleStore:
 
         fs = self._fs()
         if fs is not None:
-            doc_ref = fs.collection(self._commands_collection).document(command_id)
+            collection = fs.collection(self._commands_collection)
+            doc_ref = collection.document(command_id) if command_id else None
             try:
                 from google.cloud import firestore as gc_firestore
 
                 @gc_firestore.transactional
                 def _claim_in_tx(transaction, ref):
+                    if ref is None:
+                        head = next_command_id(
+                            self._build_queued_query(fs, clean_id),
+                            self._order_ref(fs, clean_id),
+                            transaction,
+                        )
+                        if head is None:
+                            return None
+                        ref = collection.document(head)
                     snap = ref.get(transaction=transaction)
                     if not snap.exists:
                         return None
@@ -361,6 +508,8 @@ class RemoteScheduleStore:
                 tx = fs.transaction()
                 return _claim_in_tx(tx, doc_ref)
             except ImportError:
+                if doc_ref is None:
+                    raise
                 snap = doc_ref.get()
                 if not snap.exists:
                     return None
@@ -382,6 +531,13 @@ class RemoteScheduleStore:
                 return copy.deepcopy(data)
 
         with self._lock:
+            if command_id is None:
+                queued = self.list_queued_commands(clean_id)
+                command_id = next(
+                    (c["command_id"] for c in queued if c.get("origin_session_id")), None
+                )
+                if command_id is None:
+                    return None
             command = self._commands.get(command_id)
             if command is None:
                 return None
@@ -554,8 +710,9 @@ class RemoteScheduleStore:
                 and hmac.compare_digest(origin_sid, session_id)
             )
             scope_note = "originating session" if is_origin else "emergency admin override"
+            was_queued = command.get("status") == "queued"
             command["abort_requested"] = True
-            command["status"] = "abort_requested"
+            command["status"] = "aborted" if was_queued else "abort_requested"
             command["updated_at_ms"] = now_ms
             self._append_log(
                 command,
@@ -776,7 +933,11 @@ class RemoteScheduleStore:
             if command.get("status") in TERMINAL_COMMAND_STATUSES:
                 return command, ValueError("Command is already in a terminal state")
 
-            if command.get("abort_requested") and decision == "confirm":
+            is_plasma_off = str(active_prompt.get("kind") or "") in {
+                "plasma_off",
+                "abort_plasma_off",
+            }
+            if command.get("abort_requested") and decision == "confirm" and not is_plasma_off:
                 return command, ValueError(
                     "Command abort has been requested; plasma prompt can no longer be confirmed"
                 )
@@ -809,7 +970,9 @@ class RemoteScheduleStore:
                     level="warning",
                 )
             else:
-                command["status"] = "running"
+                command["status"] = (
+                    "abort_requested" if command.get("abort_requested") else "running"
+                )
                 self._append_log(
                     command,
                     f"Plasma prompt ({active_prompt.get('kind')}) confirmed by originating session",
@@ -868,6 +1031,67 @@ class RemoteScheduleStore:
             raise err
         self._notify_memory_subscribers(command_id, snapshot)
         return snapshot
+
+    # ---------------------------------------------- Ephemeral sequence state
+    def publish_sequence_state(self, command_id: str, state: dict[str, Any]) -> dict[str, Any]:
+        """Write/merge live state into the ephemeral per-sequence subcollection."""
+        payload = copy.deepcopy(state)
+        payload["command_id"] = command_id
+        payload.setdefault("updated_at_ms", self._now_ms())
+        fs = self._fs()
+        if fs is not None:
+            (
+                fs.collection(self._commands_collection)
+                .document(command_id)
+                .collection(REMOTE_SEQUENCE_STATE_SUBCOLLECTION)
+                .document(SEQUENCE_STATE_DOC_ID)
+                .set(payload, merge=True)
+            )
+            return copy.deepcopy(payload)
+        with self._lock:
+            existing = dict(self._sequence_states.get(command_id) or {})
+            existing.update(payload)
+            self._sequence_states[command_id] = existing
+            return copy.deepcopy(existing)
+
+    def get_sequence_state(self, command_id: str) -> dict[str, Any] | None:
+        """Read the ephemeral per-sequence state if it currently exists."""
+        fs = self._fs()
+        if fs is not None:
+            snap = (
+                fs.collection(self._commands_collection)
+                .document(command_id)
+                .collection(REMOTE_SEQUENCE_STATE_SUBCOLLECTION)
+                .document(SEQUENCE_STATE_DOC_ID)
+                .get()
+            )
+            if not getattr(snap, "exists", False):
+                return None
+            return copy.deepcopy(snap.to_dict() or {})
+        with self._lock:
+            state = self._sequence_states.get(command_id)
+            return copy.deepcopy(state) if state is not None else None
+
+    def cleanup_sequence_state(self, command_id: str) -> None:
+        """Delete all documents in the ephemeral per-sequence subcollection."""
+        fs = self._fs()
+        if fs is not None:
+            col_ref = (
+                fs.collection(self._commands_collection)
+                .document(command_id)
+                .collection(REMOTE_SEQUENCE_STATE_SUBCOLLECTION)
+            )
+            deleted = False
+            stream_fn = getattr(col_ref, "stream", None)
+            if callable(stream_fn):
+                for snap in stream_fn():
+                    snap.reference.delete()
+                    deleted = True
+            if not deleted:
+                col_ref.document(SEQUENCE_STATE_DOC_ID).delete()
+            return
+        with self._lock:
+            self._sequence_states.pop(command_id, None)
 
     def subscribe(
         self,
@@ -947,7 +1171,7 @@ class RemoteScheduleStore:
                 for cmd in self._commands.values()
                 if cmd.get("device_id") == clean_id and cmd.get("status") == "queued"
             ]
-        current.sort(key=lambda item: int(item.get("created_at_ms") or 0))
+            current = ordered_commands(current, self._queue_orders.get(clean_id, []))
         if current:
             try:
                 callback(current)

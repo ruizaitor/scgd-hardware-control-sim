@@ -16,6 +16,9 @@ def _device(device_id):
     return device_id
 
 
+POSITION_SCAN_SEQUENCES = frozenset({"XY_SCAN", "XYZ_SCAN", "FINE_XY_SCAN"})
+
+
 def _run_start(run_id, device_id, allowed_devices=None):
     """Reject noncanonical and cross-device IDs before touching cloud data."""
     if not isinstance(run_id, str):
@@ -25,7 +28,7 @@ def _run_start(run_id, device_id, allowed_devices=None):
     if (
         len(parts) != 4
         or parts[0] not in valid_prefixes
-        or parts[1] != "XY_SCAN"
+        or parts[1] not in POSITION_SCAN_SEQUENCES
         or not re.fullmatch(r"[1-9][0-9]{12}", parts[2])
         or not re.fullmatch(r"[0-9a-f]{32}", parts[3])
     ):
@@ -45,6 +48,8 @@ def load_scan(
     *,
     configuration_ids,
     verified_acquisitions,
+    use_manifest_join=False,
+    acquisition_count=None,
 ):
     """Read every acquisition, limited to the integration window and its neighbors.
 
@@ -72,7 +77,7 @@ def load_scan(
         raise RuntimeError("Firestore and BigQuery clients are required")
     if not isinstance(table_id, str) or not re.fullmatch(r"`[A-Za-z0-9_.:-]+`", table_id):
         raise ValueError("Invalid measurements table identifier")
-    if not configuration_ids or not verified_acquisitions:
+    if not configuration_ids or (not verified_acquisitions and not use_manifest_join):
         raise ValueError("Registered configurations and verified acquisitions are required")
     col = (
         fs_schema.configurations_collection(fs_client, canonical_id)
@@ -93,6 +98,65 @@ def load_scan(
         raise LookupError("Registered configurations are unavailable")
     if not configs:
         raise LookupError("XY_SCAN execution not found for this device")
+    if use_manifest_join:
+        from portal.cloud import clients as cloud
+
+        manifest_table = cloud.sequence_manifest_source(bq_client)
+        sql = f"""
+            SELECT
+                source.timestamp,
+                source.configuration_id,
+                ARRAY(
+                    SELECT w
+                    FROM UNNEST(source.wavelengths) AS w WITH OFFSET idx
+                    WHERE w BETWEEN @wl_min AND @wl_max
+                    ORDER BY idx
+                ) AS wavelengths,
+                ARRAY(
+                    SELECT source.intensities[OFFSET(idx)]
+                    FROM UNNEST(source.wavelengths) AS w WITH OFFSET idx
+                    WHERE w BETWEEN @wl_min AND @wl_max
+                    ORDER BY idx
+                ) AS intensities
+            FROM {manifest_table} AS m
+            INNER JOIN {table_id} AS source
+              ON source.configuration_id = m.configuration_id
+             AND source.timestamp = m.timestamp
+            WHERE source.configuration_id IN UNNEST(@configuration_ids)
+            ORDER BY source.timestamp ASC, source.configuration_id ASC
+        """
+        query_parameters = [
+            bigquery.ScalarQueryParameter("sequence_run_id", "STRING", run_id),
+            bigquery.ArrayQueryParameter("configuration_ids", "STRING", sorted(configs)),
+            bigquery.ScalarQueryParameter("wl_min", "FLOAT64", float(wavelength_min) - 0.5),
+            bigquery.ScalarQueryParameter("wl_max", "FLOAT64", float(wavelength_max) + 0.5),
+        ]
+        job_config = bigquery.QueryJobConfig(query_parameters=query_parameters)
+        measurements = []
+        for row in bq_client.query(sql, job_config=job_config).result(page_size=250):
+            config_id = str(row["configuration_id"])
+            if config_id not in configs:
+                raise ValueError("Measurement does not belong to selected execution")
+            timestamp = int(row["timestamp"])
+            spectrum = extract_spectrum_band(row, float(wavelength_min), float(wavelength_max))
+            measurements.append(
+                {
+                    "measurement_id": f"{config_id}:{timestamp}",
+                    "configuration_id": config_id,
+                    "timestamp": timestamp,
+                    "spectrum": spectrum,
+                }
+            )
+        cloud.validate_sequence_acquisitions(measurements, acquisition_count)
+        return {
+            "sequence_run_id": run_id,
+            "device_id": device_id,
+            "configurations": [configs[key] for key in sorted(configs)],
+            "measurements": sorted(
+                measurements, key=lambda item: (item["timestamp"], item["configuration_id"])
+            ),
+        }
+
     verified_filter = """AND EXISTS (
               SELECT 1 FROM UNNEST(@verified_acquisitions) AS accepted
               WHERE accepted.configuration_id = source.configuration_id
